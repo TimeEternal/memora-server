@@ -1,18 +1,13 @@
 /**
- * Nearby Scenic Spot & Landmark POI Resolver (Zero API Key).
- *
- * Solves the classic mobile reverse-geocoding pain point:
- * Phone GPS reverse geocoders return raw postal street numbers ("上城区xx弄xx号"),
- * whereas human memory anchors on iconic landmarks & POIs ("雷峰塔", "灵隐寺", "西湖银泰in77").
+ * High-Accuracy Scenic Spot & Landmark POI Resolver (Zero API Key).
  *
  * Strategy:
- * 1. Validate coordinates (reject NaN, out-of-range, Null Island 0,0).
- * 2. Query OpenStreetMap Overpass API within 450m for named POIs (scenic/tourism/historic/park/mall/dining)
- *    with fast timeout + Nominatim POI fallback.
- * 3. Rank candidates by human memorability weight (scenic landmark > historic/park > museum > mall > dining)
- *    combined with proximity (Haversine distance).
- * 4. Return top landmark name, category, district, original streetAddress (kept as subtitle),
- *    and top 3 nearby landmark candidates so user can 1-tap switch if two spots are adjacent.
+ * 1. Validate coordinates (reject NaN, out-of-range, Null Island 0,0) and strip numeric codes like "0571".
+ * 2. Primary Landmark Source: Chinese Wikipedia Geosearch API (zh.wikipedia.org/w/api.php)
+ *    - Returns iconic scenic spots, temples, museums, towers, parks, historic sites in ~250ms
+ *    - Naturally excludes random elementary schools, alleys, and raw street numbers!
+ *    - Converts Traditional Chinese Wikipedia titles to Simplified Chinese via variant=zh-cn!
+ * 3. Secondary Fallback: Nominatim Reverse (filtered strictly against schools/streets/hutongs/alleys).
  */
 
 export type PoiCategory =
@@ -40,72 +35,7 @@ export interface ResolvedPoiResult {
   streetAddress: string;
   isLandmark: boolean;
   nearbyCandidates: PoiCandidate[];
-  source: "overpass" | "nominatim" | "fallback";
-}
-
-function haversineMeters(lat1: number, lng1: number, lat2: number, lng2: number): number {
-  const rad = Math.PI / 180;
-  const dLat = (lat2 - lat1) * rad;
-  const dLng = (lng2 - lng1) * rad;
-  const a =
-    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-    Math.cos(lat1 * rad) * Math.cos(lat2 * rad) * Math.sin(dLng / 2) * Math.sin(dLng / 2);
-  return Math.round(6371000 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)));
-}
-
-function classifyOsmTags(tags: Record<string, string>): { category: PoiCategory; weight: number } | null {
-  const tourism = tags.tourism ?? "";
-  const historic = tags.historic ?? "";
-  const leisure = tags.leisure ?? "";
-  const amenity = tags.amenity ?? "";
-  const shop = tags.shop ?? "";
-  const natural = tags.natural ?? "";
-
-  if (
-    tourism === "attraction" ||
-    tourism === "viewpoint" ||
-    tourism === "theme_park" ||
-    tourism === "zoo" ||
-    historic === "monument" ||
-    historic === "memorial" ||
-    historic === "castle" ||
-    historic === "ruins" ||
-    historic === "archaeological_site" ||
-    amenity === "place_of_worship"
-  ) {
-    return { category: "scenic", weight: 100 };
-  }
-  if (tourism === "museum" || tourism === "gallery" || tourism === "artwork") {
-    return { category: "museum", weight: 92 };
-  }
-  if (leisure === "park" || leisure === "garden" || leisure === "nature_reserve" || natural === "water" || natural === "peak") {
-    return { category: "park", weight: 86 };
-  }
-  if (shop === "mall" || shop === "department_store") {
-    return { category: "mall", weight: 80 };
-  }
-  if (amenity === "university" || amenity === "college" || amenity === "library") {
-    return { category: "campus", weight: 76 };
-  }
-  if (amenity === "hospital" || amenity === "clinic") {
-    return { category: "hospital", weight: 74 };
-  }
-  if (amenity === "restaurant" || amenity === "cafe" || amenity === "fast_food") {
-    return { category: "dining", weight: 65 };
-  }
-  if (amenity === "parking") {
-    return { category: "parking", weight: 55 };
-  }
-  return null;
-}
-
-function pickChineseName(tags: Record<string, string>): string {
-  const raw = tags["name:zh"] || tags["name:zh-Hans"] || tags["name:zh-CN"] || tags.name || "";
-  const cleaned = raw.trim();
-  if (!cleaned || /^\d+$/.test(cleaned) || cleaned.length < 2) {
-    return "";
-  }
-  return cleaned;
+  source: "wikipedia_geo" | "nominatim" | "fallback";
 }
 
 function cleanStreetAddress(raw: string): string {
@@ -116,101 +46,110 @@ function cleanStreetAddress(raw: string): string {
   return s;
 }
 
-function isPureStreetNumber(name: string): boolean {
-  return /(路|街|巷|弄|道|胡同)\d+号?/.test(name) || /^\d+$/.test(name);
+function isNonLandmarkNoise(name: string): boolean {
+  const s = name.trim();
+  if (s.length < 2 || /^\d+$/.test(s)) {
+    return true;
+  }
+  // Reject street numbers, hutongs, alleys, elementary schools, subdistricts, metro exits
+  if (/(路|街|巷|弄|道|胡同|条)\d*号?$/.test(s)) {
+    return true;
+  }
+  if (/(小学|中学|幼儿园|街道办事处|居委会|社区|派出所|政府|区$|市$|省$)/.test(s)) {
+    return true;
+  }
+  return false;
 }
 
-interface OverpassElement {
-  lat?: number;
-  lon?: number;
-  center?: { lat?: number; lon?: number };
-  tags?: Record<string, string>;
+function inferPoiCategoryFromName(name: string): { category: PoiCategory; bonus: number } {
+  if (/(塔|寺|庙|宫|殿|楼|阁|坛|陵|景区|风景区|遗址|纪念馆|故居|古镇|长城|外滩|断桥|飞来峰|西湖|故宫|天安门)/.test(name)) {
+    return { category: "scenic", bonus: 40 };
+  }
+  if (/(博物|美术馆|艺术馆|展览馆|科技馆)/.test(name)) {
+    return { category: "museum", bonus: 32 };
+  }
+  if (/(公园|湿地|广场|植物园|动物园|湖|山|岛|湾)/.test(name)) {
+    return { category: "park", bonus: 26 };
+  }
+  if (/(银泰|万象城|广场|中心|购物|商城|大厦)/.test(name)) {
+    return { category: "mall", bonus: 18 };
+  }
+  if (/(大学|学院|图书馆)/.test(name)) {
+    return { category: "campus", bonus: 15 };
+  }
+  if (/(医院)/.test(name)) {
+    return { category: "hospital", bonus: 12 };
+  }
+  return { category: "scenic", bonus: 10 };
 }
 
-async function queryOverpassPois(lat: number, lng: number): Promise<PoiCandidate[]> {
-  // Search 450m radius for iconic scenic, historic, park, mall, and dining POIs
-  const ql = `[out:json][timeout:4];(nwr(around:450,${lat},${lng})["tourism"]["name"];nwr(around:450,${lat},${lng})["historic"]["name"];nwr(around:450,${lat},${lng})["leisure"~"park|garden|nature_reserve"]["name"];nwr(around:450,${lat},${lng})["amenity"~"place_of_worship|hospital|university|library"]["name"];nwr(around:350,${lat},${lng})["shop"~"mall|department_store"]["name"];nwr(around:200,${lat},${lng})["amenity"~"restaurant|cafe"]["name"];);out center 25;`;
+interface WikiGeoItem {
+  pageid?: number;
+  title?: string;
+  dist?: number;
+}
 
-  const endpoints = [
-    "https://overpass-api.de/api/interpreter",
-    "https://overpass.kumi.systems/api/interpreter",
-  ];
+async function queryWikipediaGeosearch(lat: number, lng: number): Promise<PoiCandidate[]> {
+  // variant=zh-cn automatically converts Traditional titles (雷峰塔/靈隱寺/故宮) into clean Simplified Chinese!
+  const url =
+    `https://zh.wikipedia.org/w/api.php?action=query&list=geosearch&gscoord=${lat}|${lng}&gsradius=900&gslimit=10&variant=zh-cn&format=json`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 3200);
+  try {
+    const resp = await fetch(url, {
+      method: "GET",
+      headers: {
+        "User-Agent": "MemoraBot/0.3 (https://github.com/TimeEternal/memora-server)",
+        Accept: "application/json",
+      },
+      signal: controller.signal,
+    });
+    if (!resp.ok) {
+      return [];
+    }
+    const data = (await resp.json()) as {
+      query?: { geosearch?: WikiGeoItem[] };
+    };
+    const items = data.query?.geosearch ?? [];
+    const results: PoiCandidate[] = [];
+    const seen = new Set<string>();
 
-  for (const endpoint of endpoints) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 3800);
-    try {
-      const resp = await fetch(endpoint, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/x-www-form-urlencoded",
-          "User-Agent": "MemoraBot/0.3 (https://github.com/TimeEternal/memora-server)",
-        },
-        body: `data=${encodeURIComponent(ql)}`,
-        signal: controller.signal,
-      });
-      if (!resp.ok) {
+    for (const item of items) {
+      // Remove disambiguation parens like "雷峰塔 (杭州)" -> "雷峰塔"
+      const rawTitle = (item.title ?? "").replace(/\s*[（(][^）)]*[）)]\s*$/g, "").trim();
+      if (!rawTitle || seen.has(rawTitle) || isNonLandmarkNoise(rawTitle)) {
         continue;
       }
-      const json = (await resp.json()) as { elements?: OverpassElement[] };
-      const elements = json.elements ?? [];
-      const byName = new Map<string, PoiCandidate>();
-
-      for (const el of elements) {
-        const tags = el.tags ?? {};
-        const name = pickChineseName(tags);
-        if (!name || isPureStreetNumber(name)) {
-          continue;
-        }
-        const cls = classifyOsmTags(tags);
-        if (!cls) {
-          continue;
-        }
-        const elLat = el.lat ?? el.center?.lat;
-        const elLng = el.lon ?? el.center?.lon;
-        const dist =
-          typeof elLat === "number" && typeof elLng === "number"
-            ? haversineMeters(lat, lng, elLat, elLng)
-            : 250;
-
-        // Higher score for closer + more iconic (scenic/museum/park beat random small shop)
-        const hasZh = /[\u4e00-\u9fa5]/.test(name) ? 18 : 0;
-        const proximityBonus = Math.max(0, 45 - dist / 10);
-        const wikidataBonus = tags.wikidata || tags.wikipedia ? 24 : 0;
-        const score = Math.round(cls.weight + hasZh + proximityBonus + wikidataBonus);
-
-        const prev = byName.get(name);
-        if (!prev || score > prev.score) {
-          byName.set(name, {
-            name,
-            category: cls.category,
-            distanceMeters: dist,
-            score,
-          });
-        }
-      }
-
-      const ranked = Array.from(byName.values()).sort((a, b) => b.score - a.score);
-      if (ranked.length > 0) {
-        return ranked.slice(0, 5);
-      }
-    } catch {
-      continue;
-    } finally {
-      clearTimeout(timer);
+      seen.add(rawTitle);
+      const dist = Math.round(typeof item.dist === "number" ? item.dist : 300);
+      const cls = inferPoiCategoryFromName(rawTitle);
+      // Closer iconic landmarks score highest
+      const proximityScore = Math.max(0, 60 - dist / 14);
+      const score = Math.round(100 + cls.bonus + proximityScore);
+      results.push({
+        name: rawTitle,
+        category: cls.category,
+        distanceMeters: dist,
+        score,
+      });
     }
+
+    return results.sort((a, b) => b.score - a.score).slice(0, 5);
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
   }
-  return [];
 }
 
-async function queryNominatimPoi(
+async function queryNominatimReverse(
   lat: number,
   lng: number
 ): Promise<{ name: string; district: string; fullAddress: string } | null> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 3200);
+  const timer = setTimeout(() => controller.abort(), 2800);
   try {
-    const url = `https://nominatim.openstreetmap.org/reverse?lat=${lat}&lon=${lng}&format=jsonv2&zoom=18&accept-language=zh-CN`;
+    const url = `https://nominatim.openstreetmap.org/reverse?lat=${lat}&lon=${lng}&format=jsonv2&zoom=17&accept-language=zh-CN`;
     const resp = await fetch(url, {
       method: "GET",
       headers: {
@@ -232,7 +171,6 @@ async function queryNominatimPoi(
       addr.historic ||
       addr.attraction ||
       addr.leisure ||
-      addr.amenity ||
       addr.shop ||
       data.name ||
       "";
@@ -279,29 +217,29 @@ export async function resolveScenicPoi(input: {
     };
   }
 
-  // Run Overpass nearby landmark search AND Nominatim reverse in parallel for speed!
-  const [overpassCandidates, nomResult] = await Promise.all([
-    queryOverpassPois(latitude, longitude),
-    queryNominatimPoi(latitude, longitude),
+  // Run fast zh.wikipedia geosearch AND Nominatim reverse IN PARALLEL (~300ms total!)
+  const [wikiCandidates, nomResult] = await Promise.all([
+    queryWikipediaGeosearch(latitude, longitude),
+    queryNominatimReverse(latitude, longitude),
   ]);
 
   const streetAddress = fallbackStreet || cleanStreetAddress(nomResult?.fullAddress ?? "");
   const district = fallbackDistrict || cleanStreetAddress(nomResult?.district ?? "") || "照片定位";
 
-  if (overpassCandidates.length > 0) {
-    const top = overpassCandidates[0];
+  if (wikiCandidates.length > 0) {
+    const top = wikiCandidates[0];
     return {
       poiName: top.name,
       poiCategory: top.category,
       businessDistrict: top.category === "scenic" || top.category === "park" ? top.name : district,
       streetAddress,
       isLandmark: true,
-      nearbyCandidates: overpassCandidates.slice(0, 4),
-      source: "overpass",
+      nearbyCandidates: wikiCandidates.slice(0, 4),
+      source: "wikipedia_geo",
     };
   }
 
-  if (nomResult && nomResult.name.length >= 2 && !isPureStreetNumber(nomResult.name)) {
+  if (nomResult && nomResult.name.length >= 2 && !isNonLandmarkNoise(nomResult.name)) {
     return {
       poiName: nomResult.name,
       poiCategory: "scenic",

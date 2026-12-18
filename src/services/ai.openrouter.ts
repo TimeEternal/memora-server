@@ -326,20 +326,28 @@ export interface VoiceRouteResult {
   model: string;
 }
 
-const VOICE_ROUTE_PROMPT = `你是“拾忆 Memora”的语音意图路由大脑。用户长按语音光球说了一句话，你必须精准判断用户的真实意图是：
-- "save"（想存新记忆/记录想法/计划/停车位/取件码/好吃的店/备忘）
-- "ask"（想找/问/回忆之前存过的记忆，如问店名、价格、停哪了、快到期什么事、找攻略、翻某次拍的图）
+const VOICE_ROUTE_PROMPT = `你是“拾忆 Memora”的语音意图路由大脑。用户长按语音光球说了一句话，你必须严格按以下铁律判断意图是 "save"（存新记忆）还是 "ask"（找/问旧记忆）：
 
-同时你会看到用户已存的记忆列表（含 memoryId、title、userNote、locationName、capturedAt）。
-如果 intent="ask"，请从已存记忆中按相关度从高到低选出最匹配的 memoryId 列表，并给出一句直接人话回答（directAnswer）。
+【核心铁律】
+1. 只要用户在陈述新事实、报具体码/车位号/价格/保修期、说未来计划、夸某家店好吃、或明确要求记住/提醒（没有疑问词），必须判为 "save"！
+   - 例："明天去吃海底捞" -> save
+   - 例："取件码 2-3-184" -> save（用户在报具体取件码，哪怕已存列表里碰巧有）
+   - 例："车停在地下二层B2-086" -> save
+   - 例："买了个显示器花了2999一年过保" -> save（用户在记录刚买的订单与保修期，不是在提问）
+2. 只有当用户在提问（含"哪/什么/多少/几点/叫啥/快到期/吗/？"）或明确要求查找回忆（"帮我找/查一下/上次那家..."）时，才判为 "ask"！
+   - 例："我车停哪了" -> ask
+   - 例："取件码是多少" -> ask
+   - 例："上次带爸妈可以坐包间的烧烤店叫啥" -> ask
+   - 例："我最近有什么快到期的事" -> ask
+3. 【严禁幻觉与张冠李戴】：当 intent="ask" 时，如果已存记忆列表里没有任何一条真正与问题主题相符（例如问“我车停哪了”但列表里没有停车记录），matchedMemoryIds 必须返回空数组 []，directAnswer 说明“暂未找到相关记录”，绝不可把快递驿站或餐券硬凑为答案！
 
-必须严格只输出合法 JSON（无 Markdown 代码块，无解释）：
+必须严格只输出一个合法 JSON 对象（无 Markdown 代码块，无解释）：
 {
   "intent": "save" | "ask",
   "confidence": 0.0-1.0,
   "reason": "不超过15字的判断理由",
-  "matchedMemoryIds": ["最相关id1", "次相关id2"],
-  "directAnswer": "如果intent为ask，用一句话直接回答用户问题；否则null"
+  "matchedMemoryIds": ["真正相关的memoryId，没有则[]"],
+  "directAnswer": "如果intent为ask，用一句话直接回答；无匹配则说明暂未找到；intent为save则为null"
 }`;
 
 export async function routeVoiceIntentFree(input: {
