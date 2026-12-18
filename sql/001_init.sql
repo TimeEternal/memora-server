@@ -65,6 +65,12 @@ CREATE TABLE IF NOT EXISTS memories (
   title VARCHAR(120) NOT NULL DEFAULT '',
   user_note TEXT NOT NULL DEFAULT '',
   attached_url VARCHAR(1024),
+  location_name VARCHAR(120),                  -- e.g. "西湖大道88号"
+  business_district VARCHAR(64),               -- e.g. "西湖商圈" for proactive geofence recall
+  latitude DOUBLE PRECISION,
+  longitude DOUBLE PRECISION,
+  geofence_radius_m INT NOT NULL DEFAULT 500,
+  geofence_enabled BOOLEAN NOT NULL DEFAULT FALSE,
   ai_fields_json TEXT,                         -- JSON: structured candidate fields & speculative tags
   user_fields_json TEXT,                       -- JSON: user-confirmed overrides (never overwritten by AI)
   sync_version BIGINT NOT NULL DEFAULT 1,
@@ -126,3 +132,15 @@ CREATE TABLE IF NOT EXISTS reminders (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS idx_reminders_user_status ON reminders (user_id, status, remind_at);
+
+-- 9. HarmonyOS Push Kit Device Tokens (for shared space updates & proactive context push)
+CREATE TABLE IF NOT EXISTS device_push_tokens (
+  device_id VARCHAR(64) PRIMARY KEY,
+  user_id VARCHAR(36) NOT NULL,
+  push_token VARCHAR(255) NOT NULL,
+  platform VARCHAR(16) NOT NULL DEFAULT 'harmonyos',
+  proactive_push_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+  daily_push_cap INT NOT NULL DEFAULT 3,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_push_tokens_user ON device_push_tokens (user_id);

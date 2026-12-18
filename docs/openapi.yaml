@@ -119,3 +119,13 @@ paths:
       summary: Prototype optional OpenRouter free-tier extraction from OCR text + user note (no raw image)
       responses:
         "200": { description: Structured candidate fields }
+  /v1/devices/push-token:
+    post:
+      summary: Register or update HarmonyOS Push Kit token and proactive push cap for current user device
+      responses:
+        "200": { description: Registered push token record }
+  /v1/recommendations/context:
+    post:
+      summary: Mind-reader contextual recall based on user's current district/GPS coordinates and deadlines
+      responses:
+        "200": { description: Ranked proactive contextual recommendations }

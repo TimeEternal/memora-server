@@ -197,6 +197,7 @@ export async function routeRequest(ctx: HttpRequestContext): Promise<HttpRespons
         title: typeof body.title === "string" ? body.title : undefined,
         userNote: typeof body.userNote === "string" ? body.userNote : undefined,
         attachedUrl: typeof body.attachedUrl === "string" ? body.attachedUrl : undefined,
+        location: (body.location as Record<string, unknown> | undefined) ?? undefined,
         aiFields: (body.aiFields as Record<string, unknown> | undefined) ?? undefined,
         userFields: (body.userFields as Record<string, unknown> | undefined) ?? undefined,
       });
@@ -252,6 +253,29 @@ export async function routeRequest(ctx: HttpRequestContext): Promise<HttpRespons
           typeof body.capturedDateIso === "string" ? body.capturedDateIso : undefined,
       });
       return { status: 200, body: result };
+    }
+
+    // 11. HarmonyOS Push Kit device token registration
+    if (method === "POST" && path === "/v1/devices/push-token") {
+      const record = store.registerDevicePushToken(userId, {
+        deviceId: String(body.deviceId ?? ""),
+        pushToken: String(body.pushToken ?? ""),
+        proactivePushEnabled: body.proactivePushEnabled !== false,
+        dailyPushCap: typeof body.dailyPushCap === "number" ? body.dailyPushCap : 3,
+      });
+      return { status: 200, body: { device: record } };
+    }
+
+    // 12. Proactive "Mind-Reader" contextual recommendations (location geofence + deadlines)
+    if (method === "POST" && path === "/v1/recommendations/context") {
+      const recommendations = store.computeContextRecommendations(userId, {
+        businessDistrict:
+          typeof body.businessDistrict === "string" ? body.businessDistrict : undefined,
+        latitude: typeof body.latitude === "number" ? body.latitude : undefined,
+        longitude: typeof body.longitude === "number" ? body.longitude : undefined,
+        limit: typeof body.limit === "number" ? body.limit : 3,
+      });
+      return { status: 200, body: { recommendations } };
     }
 
     return { status: 404, body: { error: "NOT_FOUND" } };

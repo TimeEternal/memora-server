@@ -60,6 +60,15 @@ export interface ExtractedFields {
   modelSource?: string;
 }
 
+export interface LocationContext {
+  locationName?: string | null;
+  businessDistrict?: string | null;
+  latitude?: number | null;
+  longitude?: number | null;
+  geofenceRadiusMeters?: number;
+  geofenceEnabled?: boolean;
+}
+
 export interface MemoryRecord {
   memoryId: string;
   spaceId: string;
@@ -70,11 +79,32 @@ export interface MemoryRecord {
   title: string;
   userNote: string;
   attachedUrl?: string | null;
+  location?: LocationContext | null;
   aiFields?: ExtractedFields | null;
   userFields?: Partial<ExtractedFields> | null;
   syncVersion: number;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface DevicePushTokenRecord {
+  deviceId: string;
+  userId: string;
+  pushToken: string;
+  proactivePushEnabled: boolean;
+  dailyPushCap: number;
+  updatedAt: string;
+}
+
+export interface ContextRecommendationItem {
+  memoryId: string;
+  spaceId: string;
+  title: string;
+  userNote: string;
+  triggerType: "geofence" | "deadline" | "shared_recent";
+  distanceMeters?: number;
+  pushTitle: string;
+  pushBody: string;
 }
 
 export interface AssetRecord {
