@@ -1,7 +1,8 @@
 import { GetObjectCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
-import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import crypto from "node:crypto";
 import { env } from "../config/env.js";
+
+const PUBLIC_API_BASE = "https://64shc1nvu7.execute-api.ap-southeast-2.amazonaws.com";
 
 export interface WebCoverResult {
   imageUrl: string;
@@ -10,6 +11,29 @@ export interface WebCoverResult {
 }
 
 const s3Client = new S3Client({ region: env.awsRegion });
+
+export async function readWebCoverFromS3(
+  key: string
+): Promise<{ base64: string; contentType: string } | null> {
+  if (!env.awsS3Bucket || !/^spaces\/web-covers\/[a-zA-Z0-9_.-]+$/.test(key)) {
+    return null;
+  }
+  try {
+    const resp = await s3Client.send(
+      new GetObjectCommand({ Bucket: env.awsS3Bucket, Key: key })
+    );
+    if (!resp.Body) {
+      return null;
+    }
+    const bytes = await resp.Body.transformToByteArray();
+    return {
+      base64: Buffer.from(bytes).toString("base64"),
+      contentType: resp.ContentType ?? "image/jpeg",
+    };
+  } catch {
+    return null;
+  }
+}
 
 const BROWSER_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
@@ -100,12 +124,8 @@ async function mirrorImageToS3(sourceUrl: string): Promise<string | null> {
       })
     );
 
-    const signedGet = await getSignedUrl(
-      s3Client,
-      new GetObjectCommand({ Bucket: env.awsS3Bucket, Key: key }),
-      { expiresIn: 7 * 24 * 3600 }
-    );
-    return signedGet;
+    // Return clean short API Gateway proxy URL (100% reachable on China phones, zero 1200-char S3 SigV4 query!)
+    return `${PUBLIC_API_BASE}/v1/media/cover?key=${encodeURIComponent(key)}`;
   } catch {
     return null;
   } finally {

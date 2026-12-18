@@ -14,6 +14,7 @@ import {
   deleteS3Objects,
 } from "./services/s3.service.js";
 import { enrichMotivationFree, extractStructuredMemoryFree } from "./services/ai.openrouter.js";
+import { readWebCoverFromS3 } from "./services/web-image.service.js";
 import { createDsqlStoreFromEnv } from "./store/dsql.store.js";
 import { store } from "./store/memory.store.js";
 
@@ -333,6 +334,28 @@ export async function handler(event: {
   const method = event.requestContext?.http?.method ?? "GET";
   const path = event.rawPath ?? "/";
   const query = new URLSearchParams(event.rawQueryString ?? "");
+
+  // Direct binary image proxy for AI auto-fetched web covers (fast & reliable over API Gateway in China)
+  if (method === "GET" && path === "/v1/media/cover") {
+    const key = query.get("key") ?? "";
+    const obj = await readWebCoverFromS3(key);
+    if (!obj) {
+      return {
+        statusCode: 404,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ error: "COVER_NOT_FOUND" }),
+      };
+    }
+    return {
+      statusCode: 200,
+      headers: {
+        "Content-Type": obj.contentType,
+        "Cache-Control": "public, max-age=86400",
+      },
+      body: obj.base64,
+      isBase64Encoded: true,
+    };
+  }
   let parsedBody: Record<string, unknown> = {};
   if (event.body) {
     try {

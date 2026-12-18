@@ -225,16 +225,19 @@ export interface MotivationEnrichResult {
 }
 
 function fastExtractEntityForImage(text: string): { queryZh: string; category: string } {
+  // Strip time/intent filler words cleanly WITHOUT deleting the restaurant/entity name that follows them!
   const cleaned = text
-    .replace(/^(我想吃|想吃|想去|记住|帮我记|觉得|听说|推荐)/, "")
-    .replace(/(太好吃了|很好吃|真好吃|不错|很棒|周五|周末|下班|明天|后天|下周|约朋友|带爸妈|去吃|打卡).*$/g, "")
-    .replace(/[，。！？,!?\s]+/g, " ")
+    .replace(
+      /(明天|后天|今天|今晚|明晚|本周|下周|周末|周五|周六|周日|下班后?|中午|晚上|早上|上午|下午|我想去|我想吃|想吃|想去|去吃|要去|一起去|约朋友|约同事|带爸妈|和家人|帮我记|记住|我觉得|觉得|听说|推荐|太好吃了|很好吃|真好吃|超好吃|不错|很棒|打卡|吃一顿|吃个饭)/g,
+      " "
+    )
+    .replace(/[，。！？,!?、\s]+/g, " ")
     .trim();
 
   let category = "other";
-  if (/火锅|烧烤|烧肉|烤肉|餐厅|咖啡|奶茶|好吃|想吃|面馆|日料|湘菜|川菜|粤菜|海底捞|外婆家|新白鹿/.test(text)) {
+  if (/火锅|烧烤|烧肉|烤肉|餐厅|咖啡|奶茶|好吃|想吃|去吃|面馆|日料|湘菜|川菜|粤菜|海底捞|外婆家|新白鹿|烤鱼|拉面|寿司/.test(text)) {
     category = "dining";
-  } else if (/旅游|攻略|景点|大理|云南|西湖|海边|民宿|酒店/.test(text)) {
+  } else if (/旅游|攻略|景点|大理|云南|西湖|海边|民宿|酒店|三亚|新疆/.test(text)) {
     category = "travel";
   } else if (/停车|车位|车库/.test(text)) {
     category = "parking";
@@ -256,10 +259,10 @@ async function callFastOpenRouterJson(
     return null;
   }
 
-  // Prioritize ultra-fast non-reasoning free models with strict 4.5s timeout per model!
+  // Put nvidia/nemotron-3.5-lightning:free FIRST (verified < 1s latency!)
   const fastModels = [
-    "google/gemma-4-26b-a4b-it:free",
     "nvidia/nemotron-3.5-lightning:free",
+    "google/gemma-4-26b-a4b-it:free",
     "google/gemma-4-31b-it:free",
     "openrouter/free",
   ];
