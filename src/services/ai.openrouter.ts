@@ -219,9 +219,99 @@ export interface MotivationEnrichResult {
   suggestedRemindHint: string | null;
   implicitTags: string[];
   coverImageUrl: string | null;
-  coverImageSource: "none" | "baike" | "wikimedia_s3" | "wikimedia";
+  coverImageSource: "none" | "bing_s3" | "wikimedia_s3" | "wikimedia";
   entitySnippet: string | null;
   model: string;
+}
+
+function fastExtractEntityForImage(text: string): { queryZh: string; category: string } {
+  const cleaned = text
+    .replace(/^(我想吃|想吃|想去|记住|帮我记|觉得|听说|推荐)/, "")
+    .replace(/(太好吃了|很好吃|真好吃|不错|很棒|周五|周末|下班|明天|后天|下周|约朋友|带爸妈|去吃|打卡).*$/g, "")
+    .replace(/[，。！？,!?\s]+/g, " ")
+    .trim();
+
+  let category = "other";
+  if (/火锅|烧烤|烧肉|烤肉|餐厅|咖啡|奶茶|好吃|想吃|面馆|日料|湘菜|川菜|粤菜|海底捞|外婆家|新白鹿/.test(text)) {
+    category = "dining";
+  } else if (/旅游|攻略|景点|大理|云南|西湖|海边|民宿|酒店/.test(text)) {
+    category = "travel";
+  } else if (/停车|车位|车库/.test(text)) {
+    category = "parking";
+  } else if (/书桌|装修|沙发|家具|灯具/.test(text)) {
+    category = "reference";
+  }
+
+  return {
+    queryZh: (cleaned.length >= 2 ? cleaned : text).slice(0, 12),
+    category,
+  };
+}
+
+async function callFastOpenRouterJson(
+  systemPrompt: string,
+  userMessage: string
+): Promise<{ parsed: Record<string, unknown>; model: string } | null> {
+  if (!env.openRouterApiKey) {
+    return null;
+  }
+
+  // Prioritize ultra-fast non-reasoning free models with strict 4.5s timeout per model!
+  const fastModels = [
+    "google/gemma-4-26b-a4b-it:free",
+    "nvidia/nemotron-3.5-lightning:free",
+    "google/gemma-4-31b-it:free",
+    "openrouter/free",
+  ];
+
+  for (const model of fastModels) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 4500);
+    try {
+      const resp = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${env.openRouterApiKey}`,
+          "X-Title": "Memora AWS",
+        },
+        body: JSON.stringify({
+          model,
+          messages: [
+            { role: "system", content: systemPrompt },
+            { role: "user", content: userMessage },
+          ],
+          temperature: 0.15,
+          max_tokens: 280,
+          reasoning: { effort: "none" },
+        }),
+        signal: controller.signal,
+      });
+
+      if (!resp.ok) {
+        if (resp.status === 429 || resp.status === 503 || resp.status === 404 || resp.status === 400) {
+          continue;
+        }
+        continue;
+      }
+
+      const data = (await resp.json()) as {
+        choices?: Array<{ message?: { content?: string } }>;
+      };
+      const content = data.choices?.[0]?.message?.content ?? "";
+      if (!content) {
+        continue;
+      }
+      const parsed = extractJsonObject(content);
+      return { parsed, model };
+    } catch {
+      // Timed out or network glitch -> try next fast model
+      continue;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return null;
 }
 
 export async function enrichMotivationFree(
@@ -254,56 +344,28 @@ export async function enrichMotivationFree(
     .filter(Boolean)
     .join("\n\n");
 
-  const openrouter = getClient();
-  const candidateModels = [env.openRouterFreeTextModel, "openrouter/free"].filter(
-    (m, i, arr) => Boolean(m) && arr.indexOf(m) === i
-  );
+  const refersToRecent = /刚才|刚拍|那家|上面|前面/.test(voiceText);
+  const preEntity = fastExtractEntityForImage(voiceText || ocrText);
 
-  let responseText = "";
-  let usedModel = candidateModels[0];
-  let parsed: Record<string, unknown> | null = null;
+  // Run fast OpenRouter LLM AND real-scene photo search IN PARALLEL for < 3s total latency!
+  const llmPromise = callFastOpenRouterJson(MOTIVATION_SYSTEM_PROMPT, userMessage);
+  const preImagePromise =
+    !input.hasLocalPhoto && !refersToRecent
+      ? findWebCoverImage(preEntity.queryZh, "", preEntity.category)
+      : Promise.resolve(null);
 
-  for (const model of candidateModels) {
-    try {
-      responseText = "";
-      const stream = await openrouter.chat.send({
-        chatRequest: {
-          model,
-          messages: [
-            { role: "system", content: MOTIVATION_SYSTEM_PROMPT },
-            { role: "user", content: userMessage },
-          ],
-          stream: true,
-        },
-      });
-
-      for await (const chunk of stream) {
-        const content = chunk.choices[0]?.delta?.content;
-        if (content) {
-          responseText += content;
-        }
-      }
-      usedModel = model;
-      parsed = extractJsonObject(responseText);
-      break;
-    } catch (err) {
-      const status = (err as { statusCode?: number })?.statusCode;
-      if (status === 429 || status === 503) {
-        continue;
-      }
-      // Degrade cleanly to fallback parsing below
-      break;
-    }
-  }
+  const [llmRes, preCover] = await Promise.all([llmPromise, preImagePromise]);
+  const parsed = llmRes?.parsed ?? null;
+  const usedModel = llmRes?.model ?? "heuristic";
 
   const title =
     typeof parsed?.title === "string" && parsed.title.trim().length > 0
       ? parsed.title.trim().slice(0, 24)
-      : (voiceText || ocrText).slice(0, 18);
+      : (preEntity.queryZh.length >= 2 ? `${preEntity.queryZh} · 待打卡` : (voiceText || ocrText).slice(0, 18));
   const motivationTag =
     typeof parsed?.motivationTag === "string" && parsed.motivationTag.trim().length > 0
       ? parsed.motivationTag.trim().slice(0, 10)
-      : "随手记事";
+      : (preEntity.category === "dining" ? "想吃探店" : "随手记事");
   const motivationSummary =
     typeof parsed?.motivationSummary === "string" && parsed.motivationSummary.trim().length > 0
       ? parsed.motivationSummary.trim()
@@ -311,8 +373,11 @@ export async function enrichMotivationFree(
   const entityName =
     typeof parsed?.entityName === "string" && parsed.entityName.trim().length > 0
       ? parsed.entityName.trim()
-      : null;
-  const category = typeof parsed?.category === "string" ? parsed.category : "other";
+      : (preEntity.queryZh.length >= 2 ? preEntity.queryZh : null);
+  const category =
+    typeof parsed?.category === "string" && parsed.category.length > 0
+      ? parsed.category
+      : preEntity.category;
   const matchedRecentMemoryId =
     typeof parsed?.matchedRecentMemoryId === "string" &&
     parsed.matchedRecentMemoryId.trim().length > 0 &&
@@ -331,33 +396,17 @@ export async function enrichMotivationFree(
     ? parsed.implicitTags.filter((x): x is string => typeof x === "string").slice(0, 5)
     : [];
 
-  const queryZh =
-    typeof parsed?.imageSearchQueryZh === "string" && parsed.imageSearchQueryZh.trim().length > 0
-      ? parsed.imageSearchQueryZh.trim()
-      : entityName ?? voiceText.slice(0, 10);
-  const queryEn =
-    typeof parsed?.imageSearchQueryEn === "string" && parsed.imageSearchQueryEn.trim().length > 0
-      ? parsed.imageSearchQueryEn.trim()
-      : category === "dining"
-        ? "delicious restaurant food dish"
-        : category === "travel"
-          ? "scenic travel destination landscape"
-          : category === "parking"
-            ? "underground parking garage"
-            : "minimalist lifestyle";
-
-  // Automatically fetch a real web cover image when user didn't pick a photo AND didn't match a recent memory!
-  let coverImageUrl: string | null = null;
-  let coverImageSource: "none" | "baike" | "wikimedia_s3" | "wikimedia" = "none";
-  let entitySnippet: string | null = null;
-
-  if (!input.hasLocalPhoto && !matchedRecentMemoryId) {
-    const webCover = await findWebCoverImage(queryZh, queryEn);
-    if (webCover) {
-      coverImageUrl = webCover.imageUrl;
-      coverImageSource = webCover.source;
-      entitySnippet = webCover.entitySnippet ?? null;
-    }
+  let finalCover = preCover;
+  if (!finalCover && !input.hasLocalPhoto && !matchedRecentMemoryId) {
+    const queryZh =
+      typeof parsed?.imageSearchQueryZh === "string" && parsed.imageSearchQueryZh.trim().length > 0
+        ? parsed.imageSearchQueryZh.trim()
+        : entityName ?? preEntity.queryZh;
+    const queryEn =
+      typeof parsed?.imageSearchQueryEn === "string" && parsed.imageSearchQueryEn.trim().length > 0
+        ? parsed.imageSearchQueryEn.trim()
+        : "";
+    finalCover = await findWebCoverImage(queryZh, queryEn, category);
   }
 
   return {
@@ -370,9 +419,9 @@ export async function enrichMotivationFree(
     merchantOrPlace,
     suggestedRemindHint,
     implicitTags,
-    coverImageUrl,
-    coverImageSource,
-    entitySnippet,
-    model: parsed ? `openrouter-free:${usedModel}` : "fallback-heuristic",
+    coverImageUrl: !matchedRecentMemoryId && finalCover ? finalCover.imageUrl : null,
+    coverImageSource: !matchedRecentMemoryId && finalCover ? finalCover.source : "none",
+    entitySnippet: !matchedRecentMemoryId && finalCover ? (finalCover.entitySnippet ?? null) : null,
+    model: parsed ? `openrouter-free:${usedModel}` : "fast-heuristic",
   };
 }

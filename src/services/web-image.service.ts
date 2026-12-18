@@ -5,11 +5,37 @@ import { env } from "../config/env.js";
 
 export interface WebCoverResult {
   imageUrl: string;
-  source: "baike" | "wikimedia_s3" | "wikimedia";
+  source: "bing_s3" | "wikimedia_s3" | "wikimedia";
   entitySnippet?: string;
 }
 
 const s3Client = new S3Client({ region: env.awsRegion });
+
+const BROWSER_UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+
+async function fetchTextWithTimeout(url: string, timeoutMs: number): Promise<string | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const resp = await fetch(url, {
+      method: "GET",
+      headers: {
+        "User-Agent": BROWSER_UA,
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+      },
+      signal: controller.signal,
+    });
+    if (!resp.ok) {
+      return null;
+    }
+    return await resp.text();
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 async function fetchJsonWithTimeout(url: string, timeoutMs: number): Promise<Record<string, unknown> | null> {
   const controller = new AbortController();
@@ -39,12 +65,12 @@ async function mirrorImageToS3(sourceUrl: string): Promise<string | null> {
     return null;
   }
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 4500);
+  const timer = setTimeout(() => controller.abort(), 3500);
   try {
     const resp = await fetch(sourceUrl, {
       method: "GET",
       headers: {
-        "User-Agent": "MemoraBot/0.3 (https://github.com/TimeEternal/memora-server)",
+        "User-Agent": BROWSER_UA,
       },
       signal: controller.signal,
     });
@@ -56,13 +82,13 @@ async function mirrorImageToS3(sourceUrl: string): Promise<string | null> {
       return null;
     }
     const arrayBuf = await resp.arrayBuffer();
-    if (arrayBuf.byteLength < 1024 || arrayBuf.byteLength > 4 * 1024 * 1024) {
+    if (arrayBuf.byteLength < 4096 || arrayBuf.byteLength > 4 * 1024 * 1024) {
       return null;
     }
 
     const hash = crypto.createHash("sha256").update(sourceUrl).digest("hex").slice(0, 16);
     const ext = contentType.includes("png") ? "png" : "jpg";
-    const key = `spaces/web-covers/cover_${hash}.${ext}`;
+    const key = `spaces/web-covers/photo_${hash}.${ext}`;
 
     await s3Client.send(
       new PutObjectCommand({
@@ -88,39 +114,66 @@ async function mirrorImageToS3(sourceUrl: string): Promise<string | null> {
 }
 
 /**
- * Zero-API-key automatic web cover photo finder for pure voice-first memories
- * (e.g. user says "海底捞很好吃" without taking a photo -> finds real restaurant/dish photo
- * and mirrors to private AWS S3 presigned URL for fast reliable loading on HarmonyOS).
+ * Photo-only web image finder (filters out brand logos & icons!).
+ * Tier 1: Bing Image Search with photo-only filter (+filterui:photo-photo), mirrored to private AWS S3.
+ * Tier 2: Wikimedia Commons bitmap photography (filtering out logos/icons/diagrams), mirrored to S3.
  */
 export async function findWebCoverImage(
   queryZh: string,
-  queryEn: string
+  queryEn: string,
+  category: string = "other"
 ): Promise<WebCoverResult | null> {
   const cleanZh = queryZh.trim();
   const cleanEn = queryEn.trim();
 
-  // Tier 1: Baidu Baike Open API (great for Chinese restaurants, landmarks, dishes, brands)
-  if (cleanZh.length >= 2) {
-    const baikeUrl = `https://baike.baidu.com/api/openapi/BaikeLemmaCardApi?scope=103&format=json&appid=379020&bk_key=${encodeURIComponent(cleanZh)}`;
-    const data = await fetchJsonWithTimeout(baikeUrl, 3000);
-    if (data && typeof data.image === "string" && data.image.startsWith("http")) {
-      const imgUrl = data.image.replace(/^http:\/\//, "https://");
-      const snippet = typeof data.abstract === "string" ? data.abstract.slice(0, 80) : undefined;
-      const mirrored = await mirrorImageToS3(imgUrl);
-      return {
-        imageUrl: mirrored ?? imgUrl,
-        source: "baike",
-        entitySnippet: snippet,
-      };
+  // Append real-scene photography hint so restaurant queries return delicious dishes/interiors, NEVER brand logos!
+  const sceneSuffix =
+    category === "dining" || category === "recipe"
+      ? " 美食 菜品 实拍"
+      : category === "travel"
+        ? " 风景 实拍"
+        : category === "parking"
+          ? " 地下车库"
+          : " 实拍";
+
+  // Tier 1: Bing Image Search (photo-only filter) -> fast & accurate for Chinese restaurants/places!
+  const bingQuery = cleanZh.length >= 2 ? `${cleanZh}${sceneSuffix}` : cleanEn;
+  if (bingQuery.length >= 2) {
+    const bingUrl = `https://www.bing.com/images/search?q=${encodeURIComponent(bingQuery)}&qft=+filterui:photo-photo+filterui:imagesize-medium&form=IRFLTR`;
+    const html = await fetchTextWithTimeout(bingUrl, 2800);
+    if (html) {
+      // Extract Bing high-res CDN thumbnails (tse*.mm.bing.net/th/id/OIP...)
+      const regex = /https:\/\/tse\d+\.mm\.bing\.net\/th\/id\/OIP\.[A-Za-z0-9_-]+/g;
+      const seen = new Set<string>();
+      const candidates: string[] = [];
+      let match: RegExpExecArray | null = regex.exec(html);
+      while (match !== null && candidates.length < 4) {
+        const baseUrl = match[0];
+        if (!seen.has(baseUrl)) {
+          seen.add(baseUrl);
+          candidates.push(`${baseUrl}?w=640&h=480&c=7&r=0&o=5&pid=1.7`);
+        }
+        match = regex.exec(html);
+      }
+
+      for (const candidateUrl of candidates) {
+        const mirrored = await mirrorImageToS3(candidateUrl);
+        if (mirrored) {
+          return {
+            imageUrl: mirrored,
+            source: "bing_s3",
+          };
+        }
+      }
     }
   }
 
-  // Tier 2: Wikimedia Commons API (high-resolution open-license photography, mirrored to AWS S3)
+  // Tier 2: Wikimedia Commons real photography (strictly skip logos, icons, maps, SVGs)
   const searchTerms = [cleanEn, cleanZh].filter((q) => q.length >= 2);
   for (const term of searchTerms) {
     const wikiUrl =
-      `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrlimit=6&gsrsearch=${encodeURIComponent(term)}&prop=imageinfo&iiprop=url|mime&iiurlwidth=640&format=json`;
-    const data = await fetchJsonWithTimeout(wikiUrl, 3500);
+      `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrlimit=8&gsrsearch=${encodeURIComponent(`${term} filetype:bitmap`)}&prop=imageinfo&iiprop=url|mime|size&iiurlwidth=640&format=json`;
+    const data = await fetchJsonWithTimeout(wikiUrl, 2800);
     const queryObj = data?.query as Record<string, unknown> | undefined;
     const pages = queryObj?.pages as Record<string, Record<string, unknown>> | undefined;
     if (!pages) {
@@ -128,13 +181,24 @@ export async function findWebCoverImage(
     }
 
     for (const page of Object.values(pages)) {
+      const titleLower = String(page.title ?? "").toLowerCase();
+      if (
+        titleLower.includes("logo") ||
+        titleLower.includes("icon") ||
+        titleLower.includes("symbol") ||
+        titleLower.includes("map") ||
+        titleLower.includes("flag")
+      ) {
+        continue;
+      }
       const infos = page.imageinfo as Array<Record<string, unknown>> | undefined;
       if (!infos || infos.length === 0) {
         continue;
       }
       const info = infos[0];
       const mime = String(info.mime ?? "");
-      if (!mime.includes("jpeg") && !mime.includes("png")) {
+      const width = Number(info.width ?? 0);
+      if (!mime.includes("jpeg") || width < 400) {
         continue;
       }
       const thumbUrl = typeof info.thumburl === "string" ? info.thumburl : String(info.url ?? "");
@@ -148,10 +212,6 @@ export async function findWebCoverImage(
           source: "wikimedia_s3",
         };
       }
-      return {
-        imageUrl: thumbUrl,
-        source: "wikimedia",
-      };
     }
   }
 
