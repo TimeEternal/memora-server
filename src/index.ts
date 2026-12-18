@@ -13,7 +13,7 @@ import {
   createPresignedUploadUrl,
   deleteS3Objects,
 } from "./services/s3.service.js";
-import { extractStructuredMemoryFree } from "./services/ai.openrouter.js";
+import { enrichMotivationFree, extractStructuredMemoryFree } from "./services/ai.openrouter.js";
 import { createDsqlStoreFromEnv } from "./store/dsql.store.js";
 import { store } from "./store/memory.store.js";
 
@@ -128,6 +128,26 @@ export async function routeRequest(ctx: HttpRequestContext): Promise<HttpRespons
           refreshExpiresIn: refresh.expiresIn,
         },
       };
+    }
+
+    // 3b. Prototype Voice-First Motivation Understanding & Auto Web Cover Image
+    // Accessible in local-first guest mode so voice-first capture works on first launch.
+    if (method === "POST" && path === "/v1/ai/enrich-motivation") {
+      const result = await enrichMotivationFree({
+        voiceText: typeof body.voiceText === "string" ? body.voiceText : undefined,
+        ocrText: typeof body.ocrText === "string" ? body.ocrText : undefined,
+        hasLocalPhoto: Boolean(body.hasLocalPhoto),
+        currentDistrict: typeof body.currentDistrict === "string" ? body.currentDistrict : undefined,
+        recentMemories: Array.isArray(body.recentMemories)
+          ? (body.recentMemories as Array<{
+              memoryId: string;
+              title: string;
+              category: string;
+              locationName?: string;
+            }>)
+          : undefined,
+      });
+      return { status: 200, body: result };
     }
 
     // Protected routes below

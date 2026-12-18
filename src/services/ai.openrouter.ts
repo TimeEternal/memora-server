@@ -1,6 +1,7 @@
 import { OpenRouter } from "@openrouter/sdk";
 import { env } from "../config/env.js";
 import type { ExtractedFields } from "../types/domain.js";
+import { findWebCoverImage } from "./web-image.service.js";
 
 /**
  * Prototype-only Free Model Channel using @openrouter/sdk.
@@ -173,4 +174,205 @@ export async function extractStructuredMemoryFree(
   };
 
   return { fields, model: usedModel, reasoningTokens };
+}
+
+const MOTIVATION_SYSTEM_PROMPT = `你是“拾忆 Memora”的核心动机理解引擎。
+用户不是在写普通笔记，用户是在随口说出或拍下一件“以后不想忘记的事”。你的核心任务是洞察图片/话语背后的【用户动机】，而不是简单复述文字。
+你必须严格只输出一个合法 JSON 对象（不要 Markdown 代码块，不要解释）：
+{
+  "title": "不超过18字的清晰卡片标题（如：新白鹿餐厅 · 周末想吃）",
+  "motivationTag": "2-5字核心动机标签（如：想吃探店 / 带爸妈去 / 停车防忘 / 到期前预约 / 复查提醒 / 买前比价 / 出行想去 / 临时取件）",
+  "motivationSummary": "一句自然人话总结用户为什么想记住这件事以及什么时候最需要想起它",
+  "entityName": "提到的核心店名/地点/商品/菜名/目的地，没有则为 null",
+  "category": "dining | parking | pickup | ticket | order | medical | travel | recipe | notice | reference | coupon | other",
+  "matchedRecentMemoryId": "如果用户提到“刚才/刚拍/那家/上面那个”且与提供的最近记忆高度相关，返回其 memoryId，否则 null",
+  "merchantOrPlace": "具体餐厅/门店/场馆/地点名，或 null",
+  "suggestedRemindHint": "基于用户动机的主动推荐或提醒时机（如：到达西湖附近主动推荐 / 周五晚提醒预约）",
+  "imageSearchQueryZh": "适合搜索该餐厅/菜品/景点的简短中文实体词（2-8字），如：新白鹿餐厅、炭火烧肉、海底捞火锅、大理洱海",
+  "imageSearchQueryEn": "适合在摄影图库检索配图的2-4个英文词，如：chinese hotpot restaurant、japanese yakiniku bbq、ergonomics monitor desk",
+  "implicitTags": ["便于日后口语搜索的近义词/场景词，最多5个"]
+}`;
+
+export interface RecentMemoryHint {
+  memoryId: string;
+  title: string;
+  category: string;
+  locationName?: string;
+}
+
+export interface MotivationEnrichInput {
+  voiceText?: string;
+  ocrText?: string;
+  hasLocalPhoto?: boolean;
+  currentDistrict?: string;
+  recentMemories?: RecentMemoryHint[];
+}
+
+export interface MotivationEnrichResult {
+  title: string;
+  motivationTag: string;
+  motivationSummary: string;
+  entityName: string | null;
+  category: string;
+  matchedRecentMemoryId: string | null;
+  merchantOrPlace: string | null;
+  suggestedRemindHint: string | null;
+  implicitTags: string[];
+  coverImageUrl: string | null;
+  coverImageSource: "none" | "baike" | "wikimedia_s3" | "wikimedia";
+  entitySnippet: string | null;
+  model: string;
+}
+
+export async function enrichMotivationFree(
+  input: MotivationEnrichInput
+): Promise<MotivationEnrichResult> {
+  const voiceText = (input.voiceText ?? "").trim().slice(0, 500);
+  const ocrText = (input.ocrText ?? "").trim().slice(0, 2000);
+  if (!voiceText && !ocrText) {
+    throw new Error("EMPTY_VOICE_AND_OCR");
+  }
+
+  const recentSummary =
+    Array.isArray(input.recentMemories) && input.recentMemories.length > 0
+      ? input.recentMemories
+          .slice(0, 6)
+          .map(
+            (m) =>
+              `- memoryId=${m.memoryId} | title=${m.title} | category=${m.category}${m.locationName ? ` | location=${m.locationName}` : ""}`
+          )
+          .join("\n")
+      : "(无)";
+
+  const userMessage = [
+    input.currentDistrict ? `用户当前所在区域: ${input.currentDistrict}` : "",
+    `用户是否有本地照片: ${input.hasLocalPhoto ? "是" : "否（纯语音或纯文字，需要判断关联最近记忆或联网配图）"}`,
+    `用户刚说的话: ${voiceText || "(无)"}`,
+    ocrText ? `图内 OCR 文字:\n"""\n${ocrText}\n"""` : "",
+    `用户最近的记忆列表（若用户说“刚才那家/刚拍的”，可匹配其 memoryId）:\n${recentSummary}`,
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+
+  const openrouter = getClient();
+  const candidateModels = [env.openRouterFreeTextModel, "openrouter/free"].filter(
+    (m, i, arr) => Boolean(m) && arr.indexOf(m) === i
+  );
+
+  let responseText = "";
+  let usedModel = candidateModels[0];
+  let parsed: Record<string, unknown> | null = null;
+
+  for (const model of candidateModels) {
+    try {
+      responseText = "";
+      const stream = await openrouter.chat.send({
+        chatRequest: {
+          model,
+          messages: [
+            { role: "system", content: MOTIVATION_SYSTEM_PROMPT },
+            { role: "user", content: userMessage },
+          ],
+          stream: true,
+        },
+      });
+
+      for await (const chunk of stream) {
+        const content = chunk.choices[0]?.delta?.content;
+        if (content) {
+          responseText += content;
+        }
+      }
+      usedModel = model;
+      parsed = extractJsonObject(responseText);
+      break;
+    } catch (err) {
+      const status = (err as { statusCode?: number })?.statusCode;
+      if (status === 429 || status === 503) {
+        continue;
+      }
+      // Degrade cleanly to fallback parsing below
+      break;
+    }
+  }
+
+  const title =
+    typeof parsed?.title === "string" && parsed.title.trim().length > 0
+      ? parsed.title.trim().slice(0, 24)
+      : (voiceText || ocrText).slice(0, 18);
+  const motivationTag =
+    typeof parsed?.motivationTag === "string" && parsed.motivationTag.trim().length > 0
+      ? parsed.motivationTag.trim().slice(0, 10)
+      : "随手记事";
+  const motivationSummary =
+    typeof parsed?.motivationSummary === "string" && parsed.motivationSummary.trim().length > 0
+      ? parsed.motivationSummary.trim()
+      : voiceText || title;
+  const entityName =
+    typeof parsed?.entityName === "string" && parsed.entityName.trim().length > 0
+      ? parsed.entityName.trim()
+      : null;
+  const category = typeof parsed?.category === "string" ? parsed.category : "other";
+  const matchedRecentMemoryId =
+    typeof parsed?.matchedRecentMemoryId === "string" &&
+    parsed.matchedRecentMemoryId.trim().length > 0 &&
+    parsed.matchedRecentMemoryId !== "null"
+      ? parsed.matchedRecentMemoryId.trim()
+      : null;
+  const merchantOrPlace =
+    typeof parsed?.merchantOrPlace === "string" && parsed.merchantOrPlace.trim().length > 0
+      ? parsed.merchantOrPlace.trim()
+      : entityName;
+  const suggestedRemindHint =
+    typeof parsed?.suggestedRemindHint === "string" && parsed.suggestedRemindHint.trim().length > 0
+      ? parsed.suggestedRemindHint.trim()
+      : null;
+  const implicitTags = Array.isArray(parsed?.implicitTags)
+    ? parsed.implicitTags.filter((x): x is string => typeof x === "string").slice(0, 5)
+    : [];
+
+  const queryZh =
+    typeof parsed?.imageSearchQueryZh === "string" && parsed.imageSearchQueryZh.trim().length > 0
+      ? parsed.imageSearchQueryZh.trim()
+      : entityName ?? voiceText.slice(0, 10);
+  const queryEn =
+    typeof parsed?.imageSearchQueryEn === "string" && parsed.imageSearchQueryEn.trim().length > 0
+      ? parsed.imageSearchQueryEn.trim()
+      : category === "dining"
+        ? "delicious restaurant food dish"
+        : category === "travel"
+          ? "scenic travel destination landscape"
+          : category === "parking"
+            ? "underground parking garage"
+            : "minimalist lifestyle";
+
+  // Automatically fetch a real web cover image when user didn't pick a photo AND didn't match a recent memory!
+  let coverImageUrl: string | null = null;
+  let coverImageSource: "none" | "baike" | "wikimedia_s3" | "wikimedia" = "none";
+  let entitySnippet: string | null = null;
+
+  if (!input.hasLocalPhoto && !matchedRecentMemoryId) {
+    const webCover = await findWebCoverImage(queryZh, queryEn);
+    if (webCover) {
+      coverImageUrl = webCover.imageUrl;
+      coverImageSource = webCover.source;
+      entitySnippet = webCover.entitySnippet ?? null;
+    }
+  }
+
+  return {
+    title,
+    motivationTag,
+    motivationSummary,
+    entityName,
+    category,
+    matchedRecentMemoryId,
+    merchantOrPlace,
+    suggestedRemindHint,
+    implicitTags,
+    coverImageUrl,
+    coverImageSource,
+    entitySnippet,
+    model: parsed ? `openrouter-free:${usedModel}` : "fallback-heuristic",
+  };
 }
