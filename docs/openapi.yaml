@@ -1,0 +1,121 @@
+openapi: 3.1.0
+info:
+  title: Memora (拾忆) Prototype API
+  version: 0.3.0
+  description: >
+    Contract between memora-harmony (HarmonyOS NEXT client) and memora-server (AWS Serverless backend).
+    BYOK paid LLM requests go directly from the client to user-configured endpoints;
+    this server handles authentication, private S3 presigned media storage, dual-layer organization
+    (spaces/members + memory threads/links), incremental cursor sync, and optional free OpenRouter extraction.
+paths:
+  /health:
+    get:
+      summary: Health & prototype capability check
+      responses:
+        "200":
+          description: Service status
+  /v1/auth/huawei:
+    post:
+      summary: Exchange HarmonyOS Account Kit authorizationCode for Memora JWT pair
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [authorizationCode]
+              properties:
+                authorizationCode: { type: string }
+      responses:
+        "200": { description: Authenticated user and token pair }
+  /v1/auth/sms/send:
+    post:
+      summary: Send SMS OTP (60s cooldown)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [phone]
+              properties:
+                phone: { type: string, example: "+8613800138000" }
+      responses:
+        "200": { description: OTP sent }
+  /v1/auth/sms/verify:
+    post:
+      summary: Verify SMS OTP and issue JWT pair
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [phone, code]
+              properties:
+                phone: { type: string }
+                code: { type: string }
+      responses:
+        "200": { description: Authenticated user and token pair }
+  /v1/auth/refresh:
+    post:
+      summary: Rotate refresh token and issue new access token
+      responses:
+        "200": { description: New token pair }
+  /v1/account:
+    delete:
+      summary: Self-service account deletion (purges user metadata and S3 assets)
+      responses:
+        "200": { description: Account deleted }
+  /v1/spaces:
+    get:
+      summary: List personal and shared spaces joined by current user
+      responses:
+        "200": { description: Spaces list }
+    post:
+      summary: Create a personal or shared space
+      responses:
+        "201": { description: Created space with inviteCode for shared type }
+  /v1/spaces/join:
+    post:
+      summary: Join a shared space using invite code
+      responses:
+        "200": { description: Joined space and member role }
+  /v1/assets/presign-upload:
+    post:
+      summary: Generate short-lived S3 presigned PUT URL (direct client upload)
+      responses:
+        "200": { description: Presigned PUT URL and required headers }
+  /v1/assets/presign-read:
+    post:
+      summary: Generate short-lived S3 presigned GET URL scoped to space membership
+      responses:
+        "200": { description: Presigned GET URL }
+  /v1/memories:
+    post:
+      summary: Upsert memory card (respects userFields override & tombstone guard)
+      responses:
+        "200": { description: Upserted memory }
+  /v1/links:
+    post:
+      summary: Create content-level link (supersedes / supplement / same_topic) and thread grouping
+      responses:
+        "201": { description: Created link }
+  /v1/sync:
+    get:
+      summary: Incremental cursor sync for a space (memories, assets, links, members)
+      parameters:
+        - name: spaceId
+          in: query
+          required: true
+          schema: { type: string }
+        - name: cursor
+          in: query
+          schema: { type: integer, default: 0 }
+      responses:
+        "200": { description: Delta payload and nextCursor }
+  /v1/ai/free-extract:
+    post:
+      summary: Prototype optional OpenRouter free-tier extraction from OCR text + user note (no raw image)
+      responses:
+        "200": { description: Structured candidate fields }

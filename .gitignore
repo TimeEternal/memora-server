@@ -1,0 +1,14 @@
+# Dependencies & Build
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Secrets & local env (NEVER commit API keys or AWS credentials)
+.env
+.env.local
+.env.*.local
+
+# Logs & OS
+*.log
+.DS_Store
+Thumbs.db

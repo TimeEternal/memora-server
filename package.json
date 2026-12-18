@@ -1,0 +1,23 @@
+{
+  "name": "memora-server",
+  "version": "0.1.0",
+  "description": "Memora (拾忆) AWS Serverless prototype backend for HarmonyOS NEXT",
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "start": "node dist/index.js",
+    "build": "tsc",
+    "test:ai": "tsx src/scripts/test-openrouter.ts"
+  },
+  "dependencies": {
+    "@aws-sdk/client-s3": "^3.750.0",
+    "@aws-sdk/s3-request-presigner": "^3.750.0",
+    "@openrouter/sdk": "latest",
+    "dotenv": "^16.4.7"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  }
+}
