@@ -251,64 +251,89 @@ function fastExtractEntityForImage(text: string): { queryZh: string; category: s
   };
 }
 
-async function callFastOpenRouterJson(
-  systemPrompt: string,
-  userMessage: string
-): Promise<{ parsed: Record<string, unknown>; model: string } | null> {
-  // 3-Provider Free High-Availability Cascade:
-  // 1) ModelScope Qwen/Qwen3.8-Flash-Next (~1.1s, native Chinese JSON leader)
-  // 2) OpenRouter nvidia/nemotron-3.5-lightning:free (~0.9s, verified 8/8)
-  // 3) Zhipu glm-4-flash (~1.6s) + OpenRouter fallbacks
-  interface ProviderAttempt {
-    label: string;
-    url: string;
-    apiKey: string;
-    model: string;
-    extraBody?: Record<string, unknown>;
-    timeoutMs: number;
-  }
+interface MultimodalProvider {
+  rank: number;
+  label: string;
+  url: string;
+  apiKey: string;
+  model: string;
+  textExtraBody?: Record<string, unknown>;
+}
 
-  const attempts: ProviderAttempt[] = [];
+/**
+ * Unified Multimodal (Vision + Text) Cascade ordered strictly from highest benchmark quality
+ * to fastest permanently-free reliability floor:
+ *  #1 ModelScope Qwen/Qwen3.8-Flash-Next          (Top Chinese + fine-grained VL)
+ *  #2 OpenRouter nvidia/nemotron-3.5-super-vl:free (Flagship 1M-ctx multimodal VL)
+ *  #3 OpenRouter google/gemma-4-31b-it:free        (Google Gemma 4 31B dense VL)
+ *  #4 OpenRouter google/gemma-4-26b-a4b-it:free    (Google Gemma 4 26B MoE VL)
+ *  #5 Zhipu glm-4.1v-thinking-flash                (Chinese thinking VL, ~1.9s)
+ *  #6 Zhipu glm-4v-flash                           (Permanently-free fast VL floor, ~1.4s)
+ */
+function buildRankedMultimodalCascade(): MultimodalProvider[] {
+  const list: MultimodalProvider[] = [];
   if (env.modelScopeApiKey) {
-    attempts.push({
+    list.push({
+      rank: 1,
       label: `modelscope:${env.modelScopeModel}`,
       url: "https://api-inference.modelscope.cn/v1/chat/completions",
       apiKey: env.modelScopeApiKey,
       model: env.modelScopeModel,
-      extraBody: { enable_thinking: false },
-      timeoutMs: 4500,
+      textExtraBody: { enable_thinking: false },
     });
   }
   if (env.openRouterApiKey) {
-    attempts.push({
-      label: "openrouter:nvidia/nemotron-3.5-lightning:free",
+    list.push({
+      rank: 2,
+      label: "openrouter:nvidia/nemotron-3.5-super-vl:free",
       url: "https://openrouter.ai/api/v1/chat/completions",
       apiKey: env.openRouterApiKey,
-      model: "nvidia/nemotron-3.5-lightning:free",
-      extraBody: { reasoning: { effort: "none" } },
-      timeoutMs: 4500,
+      model: "nvidia/nemotron-3.5-super-vl:free",
+      textExtraBody: { reasoning: { effort: "none" } },
     });
-    attempts.push({
+    list.push({
+      rank: 3,
+      label: "openrouter:google/gemma-4-31b-it:free",
+      url: "https://openrouter.ai/api/v1/chat/completions",
+      apiKey: env.openRouterApiKey,
+      model: "google/gemma-4-31b-it:free",
+    });
+    list.push({
+      rank: 4,
       label: "openrouter:google/gemma-4-26b-a4b-it:free",
       url: "https://openrouter.ai/api/v1/chat/completions",
       apiKey: env.openRouterApiKey,
       model: "google/gemma-4-26b-a4b-it:free",
-      timeoutMs: 4500,
     });
   }
   if (env.zhipuApiKey) {
-    attempts.push({
-      label: "zhipu:glm-4-flash",
+    list.push({
+      rank: 5,
+      label: "zhipu:glm-4.1v-thinking-flash",
       url: "https://open.bigmodel.cn/api/paas/v4/chat/completions",
       apiKey: env.zhipuApiKey,
-      model: "glm-4-flash",
-      timeoutMs: 4500,
+      model: "glm-4.1v-thinking-flash",
+    });
+    list.push({
+      rank: 6,
+      label: `zhipu:${env.zhipuVisionModel}`,
+      url: "https://open.bigmodel.cn/api/paas/v4/chat/completions",
+      apiKey: env.zhipuApiKey,
+      model: env.zhipuVisionModel,
     });
   }
+  return list;
+}
+
+async function callFastOpenRouterJson(
+  systemPrompt: string,
+  userMessage: string
+): Promise<{ parsed: Record<string, unknown>; model: string } | null> {
+  const attempts = buildRankedMultimodalCascade();
 
   for (const attempt of attempts) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), attempt.timeoutMs);
+    const timer = setTimeout(() => controller.abort(), 5000);
     try {
       const resp = await fetch(attempt.url, {
         method: "POST",
@@ -324,8 +349,8 @@ async function callFastOpenRouterJson(
             { role: "user", content: userMessage },
           ],
           temperature: 0.15,
-          max_tokens: 280,
-          ...(attempt.extraBody ?? {}),
+          max_tokens: 300,
+          ...(attempt.textExtraBody ?? {}),
         }),
         signal: controller.signal,
       });
@@ -337,11 +362,12 @@ async function callFastOpenRouterJson(
       const data = (await resp.json()) as {
         choices?: Array<{ message?: { content?: string } }>;
       };
-      const content = data.choices?.[0]?.message?.content ?? "";
-      if (!content) {
+      const rawContent = data.choices?.[0]?.message?.content ?? "";
+      if (!rawContent) {
         continue;
       }
-      const parsed = extractJsonObject(content);
+      const stripped = rawContent.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
+      const parsed = extractJsonObject(stripped);
       return { parsed, model: attempt.label };
     } catch {
       continue;
@@ -407,56 +433,11 @@ export async function analyzePhotoVisionFree(
     .filter(Boolean)
     .join("\n\n");
 
-  interface VisionAttempt {
-    label: string;
-    url: string;
-    apiKey: string;
-    model: string;
-    timeoutMs: number;
-  }
-
-  const attempts: VisionAttempt[] = [];
-  // 1) ModelScope Qwen/Qwen3.8-Flash-Next (best Chinese detail + clean JSON, ~3.4s)
-  if (env.modelScopeApiKey) {
-    attempts.push({
-      label: `modelscope:${env.modelScopeModel}`,
-      url: "https://api-inference.modelscope.cn/v1/chat/completions",
-      apiKey: env.modelScopeApiKey,
-      model: env.modelScopeModel,
-      timeoutMs: 8000,
-    });
-  }
-  // 2) Zhipu glm-4v-flash (1.48s blazing fast free vision fallback!)
-  if (env.zhipuApiKey) {
-    attempts.push({
-      label: `zhipu:${env.zhipuVisionModel}`,
-      url: "https://open.bigmodel.cn/api/paas/v4/chat/completions",
-      apiKey: env.zhipuApiKey,
-      model: env.zhipuVisionModel,
-      timeoutMs: 6500,
-    });
-    attempts.push({
-      label: "zhipu:glm-4.1v-thinking-flash",
-      url: "https://open.bigmodel.cn/api/paas/v4/chat/completions",
-      apiKey: env.zhipuApiKey,
-      model: "glm-4.1v-thinking-flash",
-      timeoutMs: 7500,
-    });
-  }
-  // 3) OpenRouter free VL fallback
-  if (env.openRouterApiKey) {
-    attempts.push({
-      label: `openrouter:${env.openRouterFreeVisionModel}`,
-      url: "https://openrouter.ai/api/v1/chat/completions",
-      apiKey: env.openRouterApiKey,
-      model: env.openRouterFreeVisionModel,
-      timeoutMs: 8000,
-    });
-  }
+  const attempts = buildRankedMultimodalCascade();
 
   for (const attempt of attempts) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), attempt.timeoutMs);
+    const timer = setTimeout(() => controller.abort(), 7500);
     try {
       const resp = await fetch(attempt.url, {
         method: "POST",
