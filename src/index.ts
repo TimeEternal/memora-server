@@ -14,7 +14,10 @@ import {
   deleteS3Objects,
 } from "./services/s3.service.js";
 import { extractStructuredMemoryFree } from "./services/ai.openrouter.js";
+import { createDsqlStoreFromEnv } from "./store/dsql.store.js";
 import { store } from "./store/memory.store.js";
+
+const activeStore = createDsqlStoreFromEnv() ?? store;
 
 interface HttpRequestContext {
   method: string;
@@ -48,6 +51,7 @@ export async function routeRequest(ctx: HttpRequestContext): Promise<HttpRespons
         body: {
           service: "memora-server",
           version: "0.3-prototype",
+          storageBackend: env.dsqlClusterEndpoint ? "aurora-dsql" : "in-memory-prototype",
           freeAiEnabled: Boolean(env.openRouterApiKey),
           freeTextModel: env.openRouterFreeTextModel,
           awsRegion: env.awsRegion,
@@ -59,7 +63,7 @@ export async function routeRequest(ctx: HttpRequestContext): Promise<HttpRespons
     if (method === "POST" && path === "/v1/auth/huawei") {
       const code = String(body.authorizationCode ?? "");
       const { unionId, displayName } = await exchangeHuaweiAuthCode(code);
-      const { user, isNewUser, defaultSpace } = store.findOrCreateUserByIdentity(
+      const { user, isNewUser, defaultSpace } = await activeStore.findOrCreateUserByIdentity(
         "huawei",
         unionId,
         displayName
@@ -91,7 +95,7 @@ export async function routeRequest(ctx: HttpRequestContext): Promise<HttpRespons
       const phone = String(body.phone ?? "");
       const code = String(body.code ?? "");
       verifySmsOtp(phone, code);
-      const { user, isNewUser, defaultSpace } = store.findOrCreateUserByIdentity("phone", phone);
+      const { user, isNewUser, defaultSpace } = await activeStore.findOrCreateUserByIdentity("phone", phone);
       const access = signToken(user.userId, "access");
       const refresh = signToken(user.userId, "refresh");
       return {
@@ -131,7 +135,7 @@ export async function routeRequest(ctx: HttpRequestContext): Promise<HttpRespons
 
     // 4. Account self-service deletion (HarmonyOS AppGallery mandatory compliance)
     if (method === "DELETE" && path === "/v1/account") {
-      const { deletedObjectKeys } = store.deleteAccount(userId);
+      const { deletedObjectKeys } = await activeStore.deleteAccount(userId);
       if (deletedObjectKeys.length > 0) {
         await deleteS3Objects(deletedObjectKeys).catch(() => undefined);
       }
@@ -143,26 +147,26 @@ export async function routeRequest(ctx: HttpRequestContext): Promise<HttpRespons
 
     // 5. Spaces (People-level organization: personal & shared spaces)
     if (method === "GET" && path === "/v1/spaces") {
-      return { status: 200, body: { spaces: store.getUserSpaces(userId) } };
+      return { status: 200, body: { spaces: await activeStore.getUserSpaces(userId) } };
     }
 
     if (method === "POST" && path === "/v1/spaces") {
       const name = String(body.name ?? "");
       const spaceType = body.spaceType === "shared" ? "shared" : "personal";
-      const space = store.createSpace(userId, name, spaceType);
+      const space = await activeStore.createSpace(userId, name, spaceType);
       return { status: 201, body: { space } };
     }
 
     if (method === "POST" && path === "/v1/spaces/join") {
       const inviteCode = String(body.inviteCode ?? "");
-      const result = store.joinSharedSpaceByInviteCode(userId, inviteCode);
+      const result = await activeStore.joinSharedSpaceByInviteCode(userId, inviteCode);
       return { status: 200, body: result };
     }
 
     // 6. S3 Presigned Upload & Read URLs
     if (method === "POST" && path === "/v1/assets/presign-upload") {
       const spaceId = String(body.spaceId ?? "");
-      store.assertSpaceRole(spaceId, userId, ["owner", "editor"]);
+      await activeStore.assertSpaceRole(spaceId, userId, ["owner", "editor"]);
       const result = await createPresignedUploadUrl({
         spaceId,
         assetId: String(body.assetId ?? crypto.randomUUID()),
@@ -177,7 +181,7 @@ export async function routeRequest(ctx: HttpRequestContext): Promise<HttpRespons
     if (method === "POST" && path === "/v1/assets/presign-read") {
       const spaceId = String(body.spaceId ?? "");
       const objectKey = String(body.objectKey ?? "");
-      store.assertSpaceRole(spaceId, userId, ["owner", "editor", "viewer"]);
+      await activeStore.assertSpaceRole(spaceId, userId, ["owner", "editor", "viewer"]);
       if (!objectKey.startsWith(`spaces/${spaceId}/`)) {
         throw new Error("FORBIDDEN_ASSET_KEY");
       }
@@ -187,7 +191,7 @@ export async function routeRequest(ctx: HttpRequestContext): Promise<HttpRespons
 
     // 7. Memories upsert & Asset registration
     if (method === "POST" && path === "/v1/memories") {
-      const memory = store.upsertMemory(userId, {
+      const memory = await activeStore.upsertMemory(userId, {
         memoryId: typeof body.memoryId === "string" ? body.memoryId : undefined,
         spaceId: String(body.spaceId ?? ""),
         threadId: typeof body.threadId === "string" ? body.threadId : undefined,
@@ -205,7 +209,7 @@ export async function routeRequest(ctx: HttpRequestContext): Promise<HttpRespons
     }
 
     if (method === "POST" && path === "/v1/assets") {
-      const asset = store.registerAsset(userId, {
+      const asset = await activeStore.registerAsset(userId, {
         assetId: typeof body.assetId === "string" ? body.assetId : undefined,
         memoryId: String(body.memoryId ?? ""),
         spaceId: String(body.spaceId ?? ""),
@@ -222,7 +226,7 @@ export async function routeRequest(ctx: HttpRequestContext): Promise<HttpRespons
 
     // 8. Content-level organization: Memory Links & Threading
     if (method === "POST" && path === "/v1/links") {
-      const link = store.createMemoryLink(userId, {
+      const link = await activeStore.createMemoryLink(userId, {
         spaceId: String(body.spaceId ?? ""),
         fromMemoryId: String(body.fromMemoryId ?? ""),
         toMemoryId: String(body.toMemoryId ?? ""),
@@ -240,7 +244,7 @@ export async function routeRequest(ctx: HttpRequestContext): Promise<HttpRespons
     if (method === "GET" && path === "/v1/sync") {
       const spaceId = query.get("spaceId") ?? "";
       const cursor = Number(query.get("cursor") ?? 0);
-      const data = store.syncSpaceChanges(userId, spaceId, Number.isFinite(cursor) ? cursor : 0);
+      const data = await activeStore.syncSpaceChanges(userId, spaceId, Number.isFinite(cursor) ? cursor : 0);
       return { status: 200, body: data };
     }
 
@@ -257,7 +261,7 @@ export async function routeRequest(ctx: HttpRequestContext): Promise<HttpRespons
 
     // 11. HarmonyOS Push Kit device token registration
     if (method === "POST" && path === "/v1/devices/push-token") {
-      const record = store.registerDevicePushToken(userId, {
+      const record = await activeStore.registerDevicePushToken(userId, {
         deviceId: String(body.deviceId ?? ""),
         pushToken: String(body.pushToken ?? ""),
         proactivePushEnabled: body.proactivePushEnabled !== false,
@@ -268,7 +272,7 @@ export async function routeRequest(ctx: HttpRequestContext): Promise<HttpRespons
 
     // 12. Proactive "Mind-Reader" contextual recommendations (location geofence + deadlines)
     if (method === "POST" && path === "/v1/recommendations/context") {
-      const recommendations = store.computeContextRecommendations(userId, {
+      const recommendations = await activeStore.computeContextRecommendations(userId, {
         businessDistrict:
           typeof body.businessDistrict === "string" ? body.businessDistrict : undefined,
         latitude: typeof body.latitude === "number" ? body.latitude : undefined,
