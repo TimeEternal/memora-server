@@ -13,7 +13,12 @@ import {
   createPresignedUploadUrl,
   deleteS3Objects,
 } from "./services/s3.service.js";
-import { enrichMotivationFree, extractStructuredMemoryFree } from "./services/ai.openrouter.js";
+import {
+  enrichMotivationFree,
+  extractStructuredMemoryFree,
+  routeVoiceIntentFree,
+} from "./services/ai.openrouter.js";
+import { resolveScenicPoi } from "./services/poi.service.js";
 import { readWebCoverFromS3 } from "./services/web-image.service.js";
 import { createDsqlStoreFromEnv } from "./store/dsql.store.js";
 import { store } from "./store/memory.store.js";
@@ -145,6 +150,38 @@ export async function routeRequest(ctx: HttpRequestContext): Promise<HttpRespons
               title: string;
               category: string;
               locationName?: string;
+            }>)
+          : undefined,
+      });
+      return { status: 200, body: result };
+    }
+
+    // 3c. Scenic Spot & Nearby Landmark POI Resolver (Upgrades "xx区xx弄xx号" -> "雷峰塔" / "灵隐寺" / "西湖银泰")
+    if (method === "POST" && path === "/v1/geo/resolve-poi") {
+      const lat = Number(body.latitude);
+      const lng = Number(body.longitude);
+      const result = await resolveScenicPoi({
+        latitude: lat,
+        longitude: lng,
+        rawAddress: typeof body.rawAddress === "string" ? body.rawAddress : undefined,
+        rawDistrict: typeof body.rawDistrict === "string" ? body.rawDistrict : undefined,
+      });
+      return { status: 200, body: result };
+    }
+
+    // 3d. Live AI SAVE-vs-ASK Voice Intent Router + Semantic Recall
+    if (method === "POST" && path === "/v1/ai/route-intent") {
+      const result = await routeVoiceIntentFree({
+        voiceText: String(body.voiceText ?? ""),
+        memories: Array.isArray(body.memories)
+          ? (body.memories as Array<{
+              memoryId: string;
+              title: string;
+              userNote?: string;
+              category?: string;
+              locationName?: string;
+              capturedAt?: string;
+              urgencyBadge?: string;
             }>)
           : undefined,
       });
