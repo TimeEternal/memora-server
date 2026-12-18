@@ -14,6 +14,7 @@ import {
   deleteS3Objects,
 } from "./services/s3.service.js";
 import {
+  analyzePhotoVisionFree,
   enrichMotivationFree,
   extractStructuredMemoryFree,
   routeVoiceIntentFree,
@@ -184,6 +185,19 @@ export async function routeRequest(ctx: HttpRequestContext): Promise<HttpRespons
               urgencyBadge?: string;
             }>)
           : undefined,
+      });
+      return { status: 200, body: result };
+    }
+
+    // 3e. Real Multimodal Photo Vision (ModelScope Qwen3.8-Flash-Next -> Zhipu glm-4v-flash -> OpenRouter VL)
+    if (method === "POST" && path === "/v1/ai/analyze-photo") {
+      const result = await analyzePhotoVisionFree({
+        imageBase64: String(body.imageBase64 ?? ""),
+        mimeType: typeof body.mimeType === "string" ? body.mimeType : "image/jpeg",
+        ocrText: typeof body.ocrText === "string" ? body.ocrText : undefined,
+        userNote: typeof body.userNote === "string" ? body.userNote : undefined,
+        locationName: typeof body.locationName === "string" ? body.locationName : undefined,
+        photoTakenLabel: typeof body.photoTakenLabel === "string" ? body.photoTakenLabel : undefined,
       });
       return { status: 200, body: result };
     }

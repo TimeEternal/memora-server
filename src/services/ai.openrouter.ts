@@ -255,46 +255,82 @@ async function callFastOpenRouterJson(
   systemPrompt: string,
   userMessage: string
 ): Promise<{ parsed: Record<string, unknown>; model: string } | null> {
-  if (!env.openRouterApiKey) {
-    return null;
+  // 3-Provider Free High-Availability Cascade:
+  // 1) ModelScope Qwen/Qwen3.8-Flash-Next (~1.1s, native Chinese JSON leader)
+  // 2) OpenRouter nvidia/nemotron-3.5-lightning:free (~0.9s, verified 8/8)
+  // 3) Zhipu glm-4-flash (~1.6s) + OpenRouter fallbacks
+  interface ProviderAttempt {
+    label: string;
+    url: string;
+    apiKey: string;
+    model: string;
+    extraBody?: Record<string, unknown>;
+    timeoutMs: number;
   }
 
-  // Put nvidia/nemotron-3.5-lightning:free FIRST (verified < 1s latency!)
-  const fastModels = [
-    "nvidia/nemotron-3.5-lightning:free",
-    "google/gemma-4-26b-a4b-it:free",
-    "google/gemma-4-31b-it:free",
-    "openrouter/free",
-  ];
+  const attempts: ProviderAttempt[] = [];
+  if (env.modelScopeApiKey) {
+    attempts.push({
+      label: `modelscope:${env.modelScopeModel}`,
+      url: "https://api-inference.modelscope.cn/v1/chat/completions",
+      apiKey: env.modelScopeApiKey,
+      model: env.modelScopeModel,
+      extraBody: { enable_thinking: false },
+      timeoutMs: 4500,
+    });
+  }
+  if (env.openRouterApiKey) {
+    attempts.push({
+      label: "openrouter:nvidia/nemotron-3.5-lightning:free",
+      url: "https://openrouter.ai/api/v1/chat/completions",
+      apiKey: env.openRouterApiKey,
+      model: "nvidia/nemotron-3.5-lightning:free",
+      extraBody: { reasoning: { effort: "none" } },
+      timeoutMs: 4500,
+    });
+    attempts.push({
+      label: "openrouter:google/gemma-4-26b-a4b-it:free",
+      url: "https://openrouter.ai/api/v1/chat/completions",
+      apiKey: env.openRouterApiKey,
+      model: "google/gemma-4-26b-a4b-it:free",
+      timeoutMs: 4500,
+    });
+  }
+  if (env.zhipuApiKey) {
+    attempts.push({
+      label: "zhipu:glm-4-flash",
+      url: "https://open.bigmodel.cn/api/paas/v4/chat/completions",
+      apiKey: env.zhipuApiKey,
+      model: "glm-4-flash",
+      timeoutMs: 4500,
+    });
+  }
 
-  for (const model of fastModels) {
+  for (const attempt of attempts) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 4500);
+    const timer = setTimeout(() => controller.abort(), attempt.timeoutMs);
     try {
-      const resp = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+      const resp = await fetch(attempt.url, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          Authorization: `Bearer ${env.openRouterApiKey}`,
+          Authorization: `Bearer ${attempt.apiKey}`,
           "X-Title": "Memora AWS",
         },
         body: JSON.stringify({
-          model,
+          model: attempt.model,
           messages: [
             { role: "system", content: systemPrompt },
             { role: "user", content: userMessage },
           ],
           temperature: 0.15,
           max_tokens: 280,
-          reasoning: { effort: "none" },
+          ...(attempt.extraBody ?? {}),
         }),
         signal: controller.signal,
       });
 
       if (!resp.ok) {
-        if (resp.status === 429 || resp.status === 503 || resp.status === 404 || resp.status === 400) {
-          continue;
-        }
         continue;
       }
 
@@ -306,15 +342,204 @@ async function callFastOpenRouterJson(
         continue;
       }
       const parsed = extractJsonObject(content);
-      return { parsed, model };
+      return { parsed, model: attempt.label };
     } catch {
-      // Timed out or network glitch -> try next fast model
       continue;
     } finally {
       clearTimeout(timer);
     }
   }
   return null;
+}
+
+const PHOTO_VISION_PROMPT = `你是“拾忆 Memora”的多模态看图记忆引擎。
+你会看到一张用户刚拍/刚选的照片（以及可能附带的拍摄地点、拍摄时间、图内 OCR 文字和用户备注）。
+请综合【画面内容 + 地点 + 时间 + 备注】洞察用户为什么保存这张照片，只输出一个合法 JSON 对象（不要 Markdown 代码块，不要解释）：
+{
+  "title": "不超过18字的清晰卡片标题（如：四宫格火锅聚餐 / B2-086地下车位 / 雷峰塔傍晚打卡 / 书房原木书桌）",
+  "motivationTag": "2-5字核心动机标签（如：想吃探店 / 景点留念 / 停车防忘 / 装修对比 / 顺手取件 / 售后质保 / 美食记录）",
+  "motivationSummary": "一句自然人话总结画面内容和用户记住它的用途",
+  "sceneDesc": "简短客观描述画面里的关键物体/菜品/环境，方便日后按画面搜出",
+  "category": "dining | parking | pickup | ticket | order | medical | travel | recipe | notice | reference | coupon | other",
+  "merchantOrPlace": "能从画面或上下文明确识别出的店名/景点/地点，没有则为 null",
+  "suggestedRemindHint": "建议提醒时机，没有则为 null",
+  "implicitTags": ["便于日后口语或按画面搜索的关键词，最多5个"]
+}`;
+
+export interface PhotoVisionInput {
+  imageBase64: string;
+  mimeType?: string;
+  ocrText?: string;
+  userNote?: string;
+  locationName?: string;
+  photoTakenLabel?: string;
+}
+
+export interface PhotoVisionResult {
+  title: string;
+  motivationTag: string;
+  motivationSummary: string;
+  sceneDesc: string;
+  category: string;
+  merchantOrPlace: string | null;
+  suggestedRemindHint: string | null;
+  implicitTags: string[];
+  model: string;
+}
+
+export async function analyzePhotoVisionFree(
+  input: PhotoVisionInput
+): Promise<PhotoVisionResult> {
+  const b64 = (input.imageBase64 ?? "").trim();
+  if (b64.length < 100 || b64.length > 2_800_000) {
+    throw new Error("INVALID_IMAGE_BASE64_SIZE");
+  }
+  const mime = input.mimeType === "image/png" ? "image/png" : "image/jpeg";
+  const dataUri = b64.startsWith("data:") ? b64 : `data:${mime};base64,${b64}`;
+
+  const contextLines = [
+    input.locationName ? `照片拍摄地点/地标: ${input.locationName}` : "",
+    input.photoTakenLabel ? `照片拍摄时间: ${input.photoTakenLabel}` : "",
+    input.userNote ? `用户口述备注: ${input.userNote}` : "",
+    input.ocrText ? `端侧 OCR 识别文字: ${input.ocrText.slice(0, 800)}` : "",
+    PHOTO_VISION_PROMPT,
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+
+  interface VisionAttempt {
+    label: string;
+    url: string;
+    apiKey: string;
+    model: string;
+    timeoutMs: number;
+  }
+
+  const attempts: VisionAttempt[] = [];
+  // 1) ModelScope Qwen/Qwen3.8-Flash-Next (best Chinese detail + clean JSON, ~3.4s)
+  if (env.modelScopeApiKey) {
+    attempts.push({
+      label: `modelscope:${env.modelScopeModel}`,
+      url: "https://api-inference.modelscope.cn/v1/chat/completions",
+      apiKey: env.modelScopeApiKey,
+      model: env.modelScopeModel,
+      timeoutMs: 8000,
+    });
+  }
+  // 2) Zhipu glm-4v-flash (1.48s blazing fast free vision fallback!)
+  if (env.zhipuApiKey) {
+    attempts.push({
+      label: `zhipu:${env.zhipuVisionModel}`,
+      url: "https://open.bigmodel.cn/api/paas/v4/chat/completions",
+      apiKey: env.zhipuApiKey,
+      model: env.zhipuVisionModel,
+      timeoutMs: 6500,
+    });
+    attempts.push({
+      label: "zhipu:glm-4.1v-thinking-flash",
+      url: "https://open.bigmodel.cn/api/paas/v4/chat/completions",
+      apiKey: env.zhipuApiKey,
+      model: "glm-4.1v-thinking-flash",
+      timeoutMs: 7500,
+    });
+  }
+  // 3) OpenRouter free VL fallback
+  if (env.openRouterApiKey) {
+    attempts.push({
+      label: `openrouter:${env.openRouterFreeVisionModel}`,
+      url: "https://openrouter.ai/api/v1/chat/completions",
+      apiKey: env.openRouterApiKey,
+      model: env.openRouterFreeVisionModel,
+      timeoutMs: 8000,
+    });
+  }
+
+  for (const attempt of attempts) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), attempt.timeoutMs);
+    try {
+      const resp = await fetch(attempt.url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${attempt.apiKey}`,
+          "X-Title": "Memora AWS Vision",
+        },
+        body: JSON.stringify({
+          model: attempt.model,
+          max_tokens: 320,
+          temperature: 0.15,
+          messages: [
+            {
+              role: "user",
+              content: [
+                { type: "image_url", image_url: { url: dataUri } },
+                { type: "text", text: contextLines },
+              ],
+            },
+          ],
+        }),
+        signal: controller.signal,
+      });
+
+      if (!resp.ok) {
+        continue;
+      }
+
+      const data = (await resp.json()) as {
+        choices?: Array<{ message?: { content?: string } }>;
+      };
+      const rawContent = data.choices?.[0]?.message?.content ?? "";
+      if (!rawContent) {
+        continue;
+      }
+      // Strip <think>...</think> if a thinking VL model responded
+      const stripped = rawContent.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
+      const parsed = extractJsonObject(stripped);
+      return {
+        title:
+          typeof parsed.title === "string" && parsed.title.trim().length > 0
+            ? parsed.title.trim().slice(0, 24)
+            : input.locationName
+              ? `${input.locationName} 拾忆`
+              : "实拍记忆",
+        motivationTag:
+          typeof parsed.motivationTag === "string" && parsed.motivationTag.trim().length > 0
+            ? parsed.motivationTag.trim().slice(0, 10)
+            : "画面记录",
+        motivationSummary:
+          typeof parsed.motivationSummary === "string" && parsed.motivationSummary.trim().length > 0
+            ? parsed.motivationSummary.trim()
+            : typeof parsed.sceneDesc === "string"
+              ? parsed.sceneDesc.trim()
+              : "已看懂照片画面并归档",
+        sceneDesc: typeof parsed.sceneDesc === "string" ? parsed.sceneDesc.trim() : "",
+        category: typeof parsed.category === "string" ? parsed.category : "other",
+        merchantOrPlace:
+          typeof parsed.merchantOrPlace === "string" &&
+          parsed.merchantOrPlace.trim().length > 0 &&
+          parsed.merchantOrPlace !== "null"
+            ? parsed.merchantOrPlace.trim()
+            : input.locationName ?? null,
+        suggestedRemindHint:
+          typeof parsed.suggestedRemindHint === "string" &&
+          parsed.suggestedRemindHint.trim().length > 0 &&
+          parsed.suggestedRemindHint !== "null"
+            ? parsed.suggestedRemindHint.trim()
+            : null,
+        implicitTags: Array.isArray(parsed.implicitTags)
+          ? parsed.implicitTags.filter((x): x is string => typeof x === "string").slice(0, 5)
+          : [],
+        model: attempt.label,
+      };
+    } catch {
+      continue;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  throw new Error("ALL_VISION_PROVIDERS_UNAVAILABLE");
 }
 
 export interface VoiceRouteResult {

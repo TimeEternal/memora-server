@@ -27,4 +27,8 @@ export const env = {
     process.env.OPENROUTER_FREE_TEXT_MODEL ?? "~z-ai/glm-latest:free",
   openRouterFreeVisionModel:
     process.env.OPENROUTER_FREE_VISION_MODEL ?? "nvidia/nemotron-3.5-super-vl:free",
+  modelScopeApiKey: process.env.MODELSCOPE_API_KEY ?? "",
+  modelScopeModel: process.env.MODELSCOPE_MODEL ?? "Qwen/Qwen3.8-Flash-Next",
+  zhipuApiKey: process.env.ZHIPU_API_KEY ?? "",
+  zhipuVisionModel: process.env.ZHIPU_VISION_MODEL ?? "glm-4v-flash",
 };

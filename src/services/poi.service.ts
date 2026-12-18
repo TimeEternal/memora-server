@@ -58,6 +58,10 @@ function isNonLandmarkNoise(name: string): boolean {
   if (/(小学|中学|幼儿园|街道办事处|居委会|社区|派出所|政府|区$|市$|省$)/.test(s)) {
     return true;
   }
+  // Reject Wikipedia historical news/event articles geolocated near landmarks (e.g. "2014年跨年夜...踩踏事件")
+  if (/(事件|事故|惨案|火灾|战争|起义|战役|运动|遇袭|\d{4}年)/.test(s)) {
+    return true;
+  }
   return false;
 }
 
