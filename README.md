@@ -36,6 +36,14 @@
 
 ---
 
+## 系统架构预览
+
+<p align="center">
+  <img src="./docs/architecture.jpg" width="100%" alt="Memora 拾忆 AWS Serverless 与多模态 AI 架构图" />
+</p>
+
+---
+
 ## 核心能力与职责边界
 
 ### 1. 统一多模态 AI 能力（6 级评分容灾链路）
