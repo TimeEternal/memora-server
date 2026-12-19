@@ -1,13 +1,45 @@
+<p align="center">
+  <img src="./docs/icon.png" width="112" height="112" alt="拾忆 Memora 后端服务图标" />
+</p>
+
 # 拾忆 Memora — AWS Serverless 后端 (`memora-server`)
 
-**拾忆（Memora）** 的 TypeScript + AWS Serverless 后端服务独立仓库，配合原生鸿蒙客户端 [`memora-harmony`](https://github.com/TimeEternal/memora-harmony) 使用。
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
+[![Build & Release Memora Server](https://github.com/TimeEternal/memora-server/actions/workflows/build.yml/badge.svg)](https://github.com/TimeEternal/memora-server/actions/workflows/build.yml)
+[![TypeScript](https://img.shields.io/badge/TypeScript-Node.js%2022-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
+[![AWS Serverless](https://img.shields.io/badge/AWS-Lambda%20%2B%20Aurora%20DSQL%20%2B%20S3-FF9900?logo=amazonwebservices&logoColor=white)](https://aws.amazon.com/)
+[![Companion Client](https://img.shields.io/badge/Client-memora--harmony-0A59F7?logo=harmonyos&logoColor=white)](https://github.com/TimeEternal/memora-harmony)
+
+**随手一拾，随时可忆。**  
+拾忆（Memora）的 TypeScript + AWS Serverless 后端独立仓库，为原生鸿蒙客户端 [`memora-harmony`](https://github.com/TimeEternal/memora-harmony) 提供多模态意图理解、EXIF 景点地标解析、双层组织同步、私有 S3 媒体代理与身份认证能力。
+
+---
+
+## 为什么做「拾忆」？（产品动机）
+
+现在很多人的手机已经变成了一个巨大的信息垃圾场：微信收藏的文章再没打开过、小红书攻略出发时找不到、停车拍的照片回来翻半天相册、朋友推荐的餐厅忘了名字、保修期和复查时间一晃就过……
+
+> **我们已经有太多保存信息的方式，却缺少一个能在需要时重新找到信息的工具。**  
+> **普通笔记软件要求用户主动整理，而拾忆的目标是让用户尽可能不整理；普通相册保存的是图片，而拾忆保存的是图片背后的事情。**
+
+`memora-server` 的核心使命，就是在**零固定服务器闲置成本、不代垫付费大模型账单**的前提下，把用户随手发来的截图、实拍照片、位置、时间和一句话语音，转化为结构化、可关联、可跨设备与家人共享的长期个人生活记忆库：
+
+| 用户保存的内容 | 端云协同做什么 |
+| :--- | :--- |
+| 一张停车场照片 / 语音 | 绑定真实车位与坐标，回取车时在「此刻」一键直达 |
+| 一张快递截图 | 提取取件码，生成临时待办卡片并支持一键复制 |
+| 一张演唱会门票 / 预约券 | 拆分有效期、最晚预约日与提醒时间 |
+| 一张购物订单 | 记录商品、实付金额与保修期限 |
+| 一篇旅游攻略 / 景点照片 | 将 EXIF 门牌号升级解析为真实景点地标并归入目的地 |
+| 一句语音「明天去吃海底捞」 | 语义判定为「存记忆」，自动匹配实景菜品图并镜像至私有 S3 |
+| 一句语音「上个月杭州烧烤店叫什么？」 | 语义判定为「问记忆」，按相关度排序直接召回原始记忆 |
 
 ---
 
 ## 核心能力与职责边界
 
 ### 1. 统一多模态 AI 能力（6 级评分容灾链路）
-服务器在首版**不代垫付费大模型**（付费模型由鸿蒙端侧 BYOK 直连），仅通过免费额度多模态视觉模型（VL）按能力评分从高到低自动容灾，提供三大核心 AI 接口：
+服务器首版**不代垫付费大模型**（付费模型由鸿蒙端侧 BYOK 直连），仅通过免费额度多模态视觉模型（VL）按能力评分从高到低自动容灾，提供三大核心接口：
 - **`POST /v1/ai/route-intent`**：语音语义意图精准分流（**SAVE 存记忆** vs **ASK 问记忆**）与防幻觉记忆召回排序。
 - **`POST /v1/ai/enrich-motivation`**：动机抽取、自动关联近期记忆，以及无图时的实景图匹配（Bing Photo-Only 过滤品牌 Logo + 镜像至私有 S3）。
 - **`POST /v1/ai/analyze-photo`**：融合压缩照片像素 + EXIF 景点地标 + 拍摄时间 + 端侧 OCR + 语音口述的多模态深度理解。
