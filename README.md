@@ -4,7 +4,7 @@
 
 # 拾忆 Memora — AWS Serverless 后端 (`memora-server`)
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Build & Release Memora Server](https://github.com/TimeEternal/memora-server/actions/workflows/build.yml/badge.svg)](https://github.com/TimeEternal/memora-server/actions/workflows/build.yml)
 [![TypeScript](https://img.shields.io/badge/TypeScript-Node.js%2022-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![AWS Serverless](https://img.shields.io/badge/AWS-Lambda%20%2B%20Aurora%20DSQL%20%2B%20S3-FF9900?logo=amazonwebservices&logoColor=white)](https://aws.amazon.com/)

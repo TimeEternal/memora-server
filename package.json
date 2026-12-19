@@ -1,6 +1,7 @@
 {
   "name": "memora-server",
   "version": "0.1.0",
+  "license": "MIT",
   "description": "Memora (拾忆) AWS Serverless prototype backend for HarmonyOS NEXT",
   "type": "module",
   "scripts": {
