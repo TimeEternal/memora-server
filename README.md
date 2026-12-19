@@ -44,33 +44,119 @@
 
 ---
 
-## 核心能力与职责边界
+## 快速上手与配置教程
 
-### 1. 统一多模态 AI 能力（6 级评分容灾链路）
-服务器首版**不代垫付费大模型**（付费模型由鸿蒙端侧 BYOK 直连），仅通过免费额度多模态视觉模型（VL）按能力评分从高到低自动容灾，提供三大核心接口：
-- **`POST /v1/ai/route-intent`**：语音语义意图精准分流（**SAVE 存记忆** vs **ASK 问记忆**）与防幻觉记忆召回排序。
-- **`POST /v1/ai/enrich-motivation`**：动机抽取、自动关联近期记忆，以及无图时的实景图匹配（Bing Photo-Only 过滤品牌 Logo + 镜像至私有 S3）。
-- **`POST /v1/ai/analyze-photo`**：融合压缩照片像素 + EXIF 景点地标 + 拍摄时间 + 端侧 OCR + 语音口述的多模态深度理解。
+### 第一步：本地 3 分钟极速启动（无需 AWS 账号即可体验）
 
-### 2. 地理与媒体代理服务
-- **`POST /v1/geo/resolve-poi`**：将照片 EXIF 原始门牌地址（如 `xx区xx弄xx号`）升级解析为真实景点/地标名称（基于中文维基地理检索 + Nominatim 兜底，过滤学校/弄堂/电话区号/历史事件干扰）。
-- **`GET /v1/media/cover?key=...`**：私有 S3 封面图短链接二进制代理（路径正则白名单防穿越 + `Cache-Control` 缓存），解决直连海外 S3 预签名长链接不稳定问题。
+当未配置 `DSQL_CLUSTER_ENDPOINT` 时，服务端会自动启用内存存储模式，方便本地直接跑通全套 API 与 AI 能力：
 
-### 3. 认证、双层组织与同步
-- **身份认证**：华为 `Account Kit` `authorizationCode` 后端验签换码 + 手机验证码登录 + JWT 签发与 Refresh Token 轮换 + 自助注销。
-- **双层组织关系**：
-  - 人际空间：`spaces` + `space_members`（个人/共享空间、邀请码、`owner / editor / viewer` 权限）；
-  - 记忆关联：`memories.thread_id` + `memory_links`（`supersedes / supplement / same_topic`）。
-- **私有媒体存储**：Amazon S3（开启 Block Public Access 与 SSE-S3 `AES256` 加密）+ 预签名直传。
+```bash
+git clone https://github.com/TimeEternal/memora-server.git
+cd memora-server
+npm install
+cp .env.example .env
+```
+
+编辑 `.env`（**至少配置 1 个下方免费 AI 平台的 Key 即可启用多模态能力**），然后启动：
+
+```bash
+npm run dev       # 启动本地开发服务：http://localhost:8787
+npm run test:ai   # 烟测多模态 / 文本结构化抽取链路
+npm run build     # TypeScript 编译检查
+```
 
 ---
 
-## 技术栈与目录结构
+### 第二步：配置免费多模态 AI 容灾链路
 
-- **运行环境**：Node.js 22 + TypeScript + AWS Lambda + Amazon API Gateway (HTTP API)
-- **数据存储**：Amazon Aurora DSQL（或 PostgreSQL Serverless）+ Amazon S3
-- **接口契约**：[`docs/openapi.yaml`](docs/openapi.yaml)
-- **数据库 Schema**：[`sql/001_init.sql`](sql/001_init.sql)
+`memora-server` 内置了 **6 级按能力评分从高到低的 100% 多模态 VL 容灾链路**（见 [`src/services/ai.openrouter.ts`](src/services/ai.openrouter.ts)）。当高优先级模型触发限流或超时，系统会自动无缝降级到下一级模型：
+
+| 容灾顺位 | 平台 | 模型 | 对应环境变量 | 申请 Key 入口 |
+| :---: | :--- | :--- | :--- | :--- |
+| **#1** | **魔搭 ModelScope** | `Qwen/Qwen3.8-Flash-Next` | `MODELSCOPE_API_KEY` | [ModelScope API 令牌](https://modelscope.cn/my/myaccesstoken) |
+| **#2** | **OpenRouter** | `nvidia/nemotron-3.5-super-vl:free` | `OPENROUTER_API_KEY` | [OpenRouter Keys](https://openrouter.ai/keys) |
+| **#3** | **OpenRouter** | `google/gemma-4-31b-it:free` | `OPENROUTER_API_KEY` | 同上 |
+| **#4** | **OpenRouter** | `google/gemma-4-26b-a4b-it:free` | `OPENROUTER_API_KEY` | 同上 |
+| **#5** | **智谱 BigModel** | `glm-4.1v-thinking-flash`（自动剥离思考标签） | `ZHIPU_API_KEY` | [智谱开放平台](https://open.bigmodel.cn/usercenter/apikeys) |
+| **#6** | **智谱 BigModel** | `glm-4v-flash`（永久免费托底） | `ZHIPU_API_KEY` | 同上 |
+
+> **小贴士**：
+> - **不需要三家全配**：只填任意 1 个平台的 Key 就能正常工作（推荐至少配 **智谱 `ZHIPU_API_KEY`** 作为永久免费托底，或同时配齐三家实现高可用容灾）；
+> - 想要自定义单平台模型名，可在 `.env` 或 Lambda 环境变量中覆盖 `MODELSCOPE_MODEL`、`OPENROUTER_FREE_VISION_MODEL`、`ZHIPU_VISION_MODEL`。
+
+最小可运行 `.env` 示例：
+```ini
+PORT=8787
+NODE_ENV=development
+JWT_SECRET=replace-with-random-32-char-secret
+SMS_PROTOTYPE_MODE=true
+
+# 至少配置以下任意一个免费多模态 API Key
+MODELSCOPE_API_KEY=<your-modelscope-api-key>
+OPENROUTER_API_KEY=<your-openrouter-api-key>
+ZHIPU_API_KEY=<your-zhipu-api-key>
+```
+
+---
+
+### 第三步：部署到 AWS Serverless（生产/个人长期托管）
+
+整套架构基于 **API Gateway + Lambda + Aurora DSQL + 私有 S3**，日常个人/小团队测试基本处于 AWS 免费层或极低按量费用：
+
+1. **创建私有 Amazon S3 Bucket**：
+   - 保持 **Block all public access（阻止所有公开访问）** 开启，启用服务端加密 `SSE-S3 (AES256)`，记下 Bucket 名称填入 `AWS_S3_BUCKET`。
+2. **创建 Amazon Aurora DSQL 集群并初始化表结构**：
+   - 创建集群后获取端点 `<cluster-id>.dsql.<region>.on.aws`，填入 `DSQL_CLUSTER_ENDPOINT`；
+   - 执行 [`sql/001_init.sql`](sql/001_init.sql) 或运行迁移脚本 `npx tsx src/scripts/migrate-dsql.ts` 创建全部核心表与索引。
+3. **部署 AWS Lambda（Node.js 22）与 HTTP API Gateway**：
+   - 从本仓库 **[Releases](https://github.com/TimeEternal/memora-server/releases)** 下载最新 `Memora-Server-lambda-bundle.zip`（或本地 `npm run build` 后打包 `dist/`、`node_modules/`、`package.json`）；
+   - 创建 `nodejs22.x` Lambda 函数（推荐 512MB 内存、30s 超时，Handler 为 `dist/index.handler`），为执行角色授予上述 S3 读写权限与 Aurora DSQL 连接权限；
+   - 绑定一个 **Amazon API Gateway (HTTP API)** 并将 `$default` 路由指向该 Lambda，将生成的网关域名填入 Lambda 环境变量 **`PUBLIC_API_BASE_URL`**（用于生成 `/v1/media/cover` 短链）；
+   - 按下方 Secrets 清单补齐 `JWT_SECRET` 与 AI 平台 Key。
+4. **对接鸿蒙客户端**：
+   - 将你的 API Gateway 地址填入 [`memora-harmony`](https://github.com/TimeEternal/memora-harmony) 的 `.env.local`（或 GitHub Secret `MEMORA_SERVER_BASE_URL`）后编译安装即可连通。
+
+---
+
+### 第四步：核心接口快速烟测
+
+将 `<API_BASE>` 替换为你的 `http://localhost:8787` 或 AWS API Gateway 地址：
+
+```bash
+# 1. 健康检查
+curl "<API_BASE>/health"
+
+# 2. 语音语义意图分流（SAVE 存记忆 vs ASK 问记忆）
+curl -X POST "<API_BASE>/v1/ai/route-intent" \
+  -H "Content-Type: application/json" \
+  -d '{"utterance":"明天晚上去吃海底捞火锅","memories":[]}'
+
+# 3. 照片 EXIF 坐标转景点地标
+curl -X POST "<API_BASE>/v1/geo/resolve-poi" \
+  -H "Content-Type: application/json" \
+  -d '{"latitude":30.2314,"longitude":120.1489,"rawAddress":"西湖区南山路15号"}'
+```
+
+完整接口定义请查看 [`docs/openapi.yaml`](docs/openapi.yaml)。
+
+---
+
+## 核心能力与职责边界
+
+1. **多模态 AI 接口**：
+   - `POST /v1/ai/route-intent`：语音语义存/问分流与防幻觉记忆召回排序；
+   - `POST /v1/ai/enrich-motivation`：动机抽取、近期记忆关联与 Bing Photo-Only 实景图匹配（自动过滤品牌 Logo 并镜像至私有 S3）；
+   - `POST /v1/ai/analyze-photo`：融合照片压缩像素 + EXIF 地标 + EXIF 拍摄时间 + 端侧 OCR + 语音口述的多模态深度理解。
+2. **地理与媒体代理**：
+   - `POST /v1/geo/resolve-poi`：基于中文维基地理检索 + Nominatim 兜底，将原始门牌号升级为真实景点/地标名称；
+   - `GET /v1/media/cover?key=...`：私有 S3 封面图短链接二进制代理（路径正则白名单防穿越 + `Cache-Control` 缓存）。
+3. **认证与双层组织同步**：
+   - 华为 `Account Kit` `authorizationCode` 验签换码 + 手机验证码登录 + JWT 轮换；
+   - 人际空间（`spaces` / `space_members`）与内容记忆串（`memories.thread_id` / `memory_links`）增量同步。
+
+---
+
+## 目录结构
 
 ```text
 src/
@@ -92,35 +178,14 @@ src/
 
 ---
 
-## 本地开发
-
-### 1. 配置环境变量（严禁提交 `.env`）
-```bash
-npm install
-cp .env.example .env
-```
-按需在 `.env` 中填入本地调试密钥与地址（完整变量说明见 [`.env.example`](.env.example)）。
-
-### 2. 启动与检查
-```bash
-npm run dev       # 启动本地开发服务 http://localhost:8787
-npm run build     # TypeScript 编译校验
-npm run test:ai   # 验证 AI 结构化抽取链路
-```
-
-### 3. 数据库初始化
-将 [`sql/001_init.sql`](sql/001_init.sql) 或运行 `src/scripts/migrate-dsql.ts` 应用到 **Amazon Aurora DSQL** / **PostgreSQL**。
-
----
-
 ## CI/CD 与 GitHub Secrets 配置
 
 仓库已配置 **GitHub Actions + git-cliff**（见 [`.github/workflows/build.yml`](.github/workflows/build.yml)）：
-- 每次 PR / 推送均自动执行 `npm ci` + `npm run build` 校验并打包生产 Lambda 包 `Memora-Server-lambda-bundle.zip`；
-- 推送 `main` 更新滚动 `latest` Release，推送 `v*` 标签生成 `git-cliff` 中文更新日志并发布正式 Release；
+- 每次 PR / 推送均自动执行 `npm ci` + `npm run build` 校验并打包 `Memora-Server-lambda-bundle.zip`；
+- 推送 `main` 更新滚动 `latest` Release，推送 `v*` 标签自动生成 `git-cliff` 中文更新日志并发布正式 Release；
 - 若配置了 AWS OIDC 角色（`AWS_ROLE_TO_ASSUME`）或 IAM 凭证，推送 `main` 时会自动部署 Lambda 代码并同步全部运行时环境变量。
 
-请在 GitHub 仓库 **Settings → Secrets and variables → Actions** 中配置以下 Secrets：
+Fork 后在 **Settings → Secrets and variables → Actions** 中配置以下 Secrets：
 
 | Secret 名称 | 分类 | 说明 |
 | :--- | :--- | :--- |
