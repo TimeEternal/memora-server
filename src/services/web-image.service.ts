@@ -2,8 +2,6 @@ import { GetObjectCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3
 import crypto from "node:crypto";
 import { env } from "../config/env.js";
 
-const PUBLIC_API_BASE = "https://64shc1nvu7.execute-api.ap-southeast-2.amazonaws.com";
-
 export interface WebCoverResult {
   imageUrl: string;
   source: "bing_s3" | "wikimedia_s3" | "wikimedia";
@@ -124,8 +122,9 @@ async function mirrorImageToS3(sourceUrl: string): Promise<string | null> {
       })
     );
 
-    // Return clean short API Gateway proxy URL (100% reachable on China phones, zero 1200-char S3 SigV4 query!)
-    return `${PUBLIC_API_BASE}/v1/media/cover?key=${encodeURIComponent(key)}`;
+    // Return clean short API Gateway proxy URL configured via PUBLIC_API_BASE_URL env var
+    const pathUrl = `/v1/media/cover?key=${encodeURIComponent(key)}`;
+    return env.publicApiBaseUrl ? `${env.publicApiBaseUrl}${pathUrl}` : pathUrl;
   } catch {
     return null;
   } finally {

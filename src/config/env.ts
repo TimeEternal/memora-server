@@ -14,9 +14,10 @@ export const env = {
     "https://oauth-login.cloud.huawei.com/oauth2/v3/token",
   smsPrototypeMode: (process.env.SMS_PROTOTYPE_MODE ?? "true") === "true",
 
-  awsRegion: process.env.AWS_REGION ?? "ap-southeast-2",
+  awsRegion: process.env.AWS_REGION ?? "us-east-1",
   awsS3Bucket: process.env.AWS_S3_BUCKET ?? "memora-assets-dev",
   cloudFrontDomain: process.env.CLOUDFRONT_DOMAIN ?? "",
+  publicApiBaseUrl: (process.env.PUBLIC_API_BASE_URL ?? "").replace(/\/+$/, ""),
 
   dsqlClusterEndpoint: process.env.DSQL_CLUSTER_ENDPOINT ?? "",
   databaseUrl: process.env.DATABASE_URL ?? "",

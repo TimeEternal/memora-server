@@ -16,6 +16,7 @@ on:
 
 permissions:
   contents: write
+  id-token: write
 
 jobs:
   verify:
@@ -164,3 +165,104 @@ jobs:
           body_path: release-notes.md
           files: release-assets/*
           make_latest: true
+
+  deploy-lambda:
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    needs: [package-lambda]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check AWS deployment credentials
+        id: aws-check
+        env:
+          HAS_ROLE: ${{ secrets.AWS_ROLE_TO_ASSUME != '' }}
+          HAS_KEYS: ${{ secrets.AWS_ACCESS_KEY_ID != '' && secrets.AWS_SECRET_ACCESS_KEY != '' }}
+          HAS_FUNC: ${{ secrets.AWS_LAMBDA_FUNCTION_NAME != '' && secrets.AWS_REGION != '' }}
+        run: |
+          if [ "$HAS_FUNC" = "true" ] && [ "$HAS_ROLE" = "true" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "auth_mode=oidc" >> "$GITHUB_OUTPUT"
+          elif [ "$HAS_FUNC" = "true" ] && [ "$HAS_KEYS" = "true" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "auth_mode=keys" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "auth_mode=none" >> "$GITHUB_OUTPUT"
+            echo "Skipping Lambda deploy: configure AWS_ROLE_TO_ASSUME (OIDC) or AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY in GitHub Secrets to enable auto-deploy."
+          fi
+
+      - name: Download Lambda bundle artifact
+        if: steps.aws-check.outputs.enabled == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: Memora-Server-Bundle
+          path: deploy-assets
+
+      - name: Configure AWS credentials (OIDC)
+        if: steps.aws-check.outputs.auth_mode == 'oidc'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_TO_ASSUME }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Configure AWS credentials (IAM Access Key)
+        if: steps.aws-check.outputs.auth_mode == 'keys'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Deploy bundle & sync runtime environment variables to AWS Lambda
+        if: steps.aws-check.outputs.enabled == 'true'
+        env:
+          AWS_LAMBDA_FUNCTION_NAME: ${{ secrets.AWS_LAMBDA_FUNCTION_NAME }}
+          PUBLIC_API_BASE_URL: ${{ secrets.PUBLIC_API_BASE_URL }}
+          AWS_S3_BUCKET: ${{ secrets.AWS_S3_BUCKET }}
+          DSQL_CLUSTER_ENDPOINT: ${{ secrets.DSQL_CLUSTER_ENDPOINT }}
+          JWT_SECRET: ${{ secrets.JWT_SECRET }}
+          HUAWEI_CLIENT_ID: ${{ secrets.HUAWEI_CLIENT_ID }}
+          HUAWEI_CLIENT_SECRET: ${{ secrets.HUAWEI_CLIENT_SECRET }}
+          MODELSCOPE_API_KEY: ${{ secrets.MODELSCOPE_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          ZHIPU_API_KEY: ${{ secrets.ZHIPU_API_KEY }}
+        run: |
+          aws lambda update-function-code \
+            --function-name "$AWS_LAMBDA_FUNCTION_NAME" \
+            --zip-file fileb://deploy-assets/Memora-Server-lambda-bundle.zip \
+            --query 'LastModified' --output text
+
+          aws lambda wait function-updated --function-name "$AWS_LAMBDA_FUNCTION_NAME"
+
+          python3 - <<'PY'
+          import json, os, pathlib
+          env_vars = {
+              "NODE_ENV": "production",
+              "SMS_PROTOTYPE_MODE": "true",
+              "MODELSCOPE_MODEL": "Qwen/Qwen3.8-Flash-Next",
+              "OPENROUTER_FREE_TEXT_MODEL": "~z-ai/glm-latest:free",
+              "ZHIPU_VISION_MODEL": "glm-4v-flash",
+          }
+          for key in [
+              "PUBLIC_API_BASE_URL",
+              "AWS_S3_BUCKET",
+              "DSQL_CLUSTER_ENDPOINT",
+              "JWT_SECRET",
+              "HUAWEI_CLIENT_ID",
+              "HUAWEI_CLIENT_SECRET",
+              "MODELSCOPE_API_KEY",
+              "OPENROUTER_API_KEY",
+              "ZHIPU_API_KEY",
+          ]:
+              val = os.environ.get(key, "").strip()
+              if val:
+                  env_vars[key] = val
+          pathlib.Path("/tmp/lambda-env.json").write_text(
+              json.dumps({"Variables": env_vars}), encoding="utf-8"
+          )
+          PY
+
+          aws lambda update-function-configuration \
+            --function-name "$AWS_LAMBDA_FUNCTION_NAME" \
+            --environment file:///tmp/lambda-env.json \
+            --query 'LastUpdateStatus' --output text
+          rm -f /tmp/lambda-env.json
