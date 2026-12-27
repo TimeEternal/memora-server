@@ -9,7 +9,7 @@
     "start": "node dist/index.js",
     "build": "tsc",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test tests",
+    "test": "tsx --test \"tests/*.test.ts\"",
     "test:ai": "tsx src/scripts/test-openrouter.ts"
   },
   "dependencies": {
