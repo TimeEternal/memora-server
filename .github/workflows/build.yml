@@ -37,6 +37,9 @@ jobs:
       - name: TypeScript build check
         run: npm run build
 
+      - name: Run unit tests
+        run: npm test
+
       - name: Validate cliff.toml syntax
         run: python3 -c "import tomllib; tomllib.load(open('cliff.toml', 'rb')); print('cliff.toml OK')"
 

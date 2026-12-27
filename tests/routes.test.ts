@@ -1,0 +1,309 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { handler, routeRequest } from "../src/index.js";
+import { PrototypeStore } from "../src/store/memory.store.js";
+import type { MemoraStore } from "../src/store/store.interface.js";
+
+describe("HTTP routing and Lambda handler integration", () => {
+  it("returns health payload", async () => {
+    const res = await routeRequest({
+      method: "GET",
+      path: "/health",
+      query: new URLSearchParams(),
+      headers: {},
+      body: {},
+    });
+    assert.equal(res.status, 200);
+    const body = res.body as Record<string, unknown>;
+    assert.equal(body.service, "memora-server");
+    assert.equal(typeof body.freeAiEnabled, "boolean");
+  });
+
+  it("executes SMS auth, refresh rotation, workspace CRUD, sync, and account deletion", async () => {
+    const testStore = new PrototypeStore();
+    const deps = { store: testStore };
+    const phone = `+86137${String(Date.now()).slice(-8)}`;
+
+    // 1. Send SMS OTP
+    const sendRes = await routeRequest(
+      {
+        method: "POST",
+        path: "/v1/auth/sms/send",
+        query: new URLSearchParams(),
+        headers: {},
+        body: { phone: ` ${phone} ` },
+      },
+      deps
+    );
+    assert.equal(sendRes.status, 200);
+    const devCode = (sendRes.body as { devCode: string }).devCode;
+
+    // 2. Verify OTP with padded phone -> binds normalized phone
+    const verifyRes = await routeRequest(
+      {
+        method: "POST",
+        path: "/v1/auth/sms/verify",
+        query: new URLSearchParams(),
+        headers: {},
+        body: { phone: `  ${phone}  `, code: devCode },
+      },
+      deps
+    );
+    assert.equal(verifyRes.status, 200);
+    const authData = verifyRes.body as {
+      defaultSpaceId: string;
+      accessToken: string;
+      refreshToken: string;
+    };
+    assert.ok(authData.accessToken);
+
+    // 3. Using refresh token as Bearer access token fails with 401 WRONG_TOKEN_TYPE
+    const wrongTokenRes = await routeRequest(
+      {
+        method: "GET",
+        path: "/v1/spaces",
+        query: new URLSearchParams(),
+        headers: { Authorization: `Bearer ${authData.refreshToken}` },
+        body: {},
+      },
+      deps
+    );
+    assert.equal(wrongTokenRes.status, 401);
+    assert.deepEqual(wrongTokenRes.body, { error: "WRONG_TOKEN_TYPE" });
+
+    // 4. Refresh rotation revokes old refresh token
+    const refreshRes = await routeRequest(
+      {
+        method: "POST",
+        path: "/v1/auth/refresh",
+        query: new URLSearchParams(),
+        headers: {},
+        body: { refreshToken: authData.refreshToken },
+      },
+      deps
+    );
+    assert.equal(refreshRes.status, 200);
+    const rotatedAccess = (refreshRes.body as { accessToken: string }).accessToken;
+
+    const replayRefreshRes = await routeRequest(
+      {
+        method: "POST",
+        path: "/v1/auth/refresh",
+        query: new URLSearchParams(),
+        headers: {},
+        body: { refreshToken: authData.refreshToken },
+      },
+      deps
+    );
+    assert.equal(replayRefreshRes.status, 401);
+    assert.deepEqual(replayRefreshRes.body, { error: "TOKEN_REVOKED" });
+
+    const authHeaders = { authorization: `Bearer ${rotatedAccess}` };
+
+    // 5. Reject invalid memory lifecycle
+    const badLifecycleRes = await routeRequest(
+      {
+        method: "POST",
+        path: "/v1/memories",
+        query: new URLSearchParams(),
+        headers: authHeaders,
+        body: { spaceId: authData.defaultSpaceId, lifecycle: "bogus" },
+      },
+      deps
+    );
+    assert.equal(badLifecycleRes.status, 400);
+    assert.deepEqual(badLifecycleRes.body, { error: "INVALID_MEMORY_LIFECYCLE" });
+
+    // 6. Upsert two memories, link them, and sync incrementally
+    const m1Res = await routeRequest(
+      {
+        method: "POST",
+        path: "/v1/memories",
+        query: new URLSearchParams(),
+        headers: authHeaders,
+        body: {
+          spaceId: authData.defaultSpaceId,
+          title: "海底捞优惠券",
+          aiFields: { expiryDate: "2026-12-31" },
+        },
+      },
+      deps
+    );
+    assert.equal(m1Res.status, 200);
+    const m1Id = (m1Res.body as { memory: { memoryId: string } }).memory.memoryId;
+
+    const m2Res = await routeRequest(
+      {
+        method: "POST",
+        path: "/v1/memories",
+        query: new URLSearchParams(),
+        headers: authHeaders,
+        body: {
+          spaceId: authData.defaultSpaceId,
+          title: "西湖银泰停车位",
+        },
+      },
+      deps
+    );
+    const m2Id = (m2Res.body as { memory: { memoryId: string } }).memory.memoryId;
+
+    const linkRes = await routeRequest(
+      {
+        method: "POST",
+        path: "/v1/links",
+        query: new URLSearchParams(),
+        headers: authHeaders,
+        body: {
+          spaceId: authData.defaultSpaceId,
+          fromMemoryId: m1Id,
+          toMemoryId: m2Id,
+          relationType: "same_topic",
+        },
+      },
+      deps
+    );
+    assert.equal(linkRes.status, 201);
+
+    const syncRes = await routeRequest(
+      {
+        method: "GET",
+        path: "/v1/sync",
+        query: new URLSearchParams({ spaceId: authData.defaultSpaceId, cursor: "0" }),
+        headers: authHeaders,
+        body: {},
+      },
+      deps
+    );
+    assert.equal(syncRes.status, 200);
+    assert.equal((syncRes.body as { memories: unknown[] }).memories.length, 2);
+
+    // 7. Context recommendations
+    const recRes = await routeRequest(
+      {
+        method: "POST",
+        path: "/v1/recommendations/context",
+        query: new URLSearchParams(),
+        headers: authHeaders,
+        body: { limit: 3 },
+      },
+      deps
+    );
+    assert.equal(recRes.status, 200);
+    assert.equal((recRes.body as { recommendations: unknown[] }).recommendations.length, 1);
+
+    // 8. Delete account
+    const delRes = await routeRequest(
+      {
+        method: "DELETE",
+        path: "/v1/account",
+        query: new URLSearchParams(),
+        headers: authHeaders,
+        body: {},
+      },
+      deps
+    );
+    assert.equal(delRes.status, 200);
+    assert.deepEqual(delRes.body, { deleted: true, purgedAssets: 0 });
+  });
+
+  it("handles Lambda base64 bodies, rejects non-object JSON, and masks unexpected 500 errors", async () => {
+    const testStore = new PrototypeStore();
+    const deps = { store: testStore };
+
+    // Non-object JSON body rejected with 400
+    const badJson = await handler(
+      {
+        rawPath: "/v1/geo/resolve-poi",
+        requestContext: { http: { method: "POST" } },
+        body: "null",
+      },
+      deps
+    );
+    assert.equal(badJson.statusCode, 400);
+    assert.deepEqual(JSON.parse(badJson.body), { error: "INVALID_JSON_BODY" });
+
+    // Base64-encoded JSON body decoded cleanly
+    const encodedPayload = Buffer.from(
+      JSON.stringify({ latitude: 0, longitude: 0, rawAddress: "西湖区" }),
+      "utf8"
+    ).toString("base64");
+    const poiRes = await handler(
+      {
+        rawPath: "/v1/geo/resolve-poi",
+        requestContext: { http: { method: "POST" } },
+        body: encodedPayload,
+        isBase64Encoded: true,
+      },
+      deps
+    );
+    assert.equal(poiRes.statusCode, 200);
+    assert.equal(JSON.parse(poiRes.body).source, "fallback");
+
+    // Invalid cover key returns 404 COVER_NOT_FOUND
+    const coverRes = await handler(
+      {
+        rawPath: "/v1/media/cover",
+        rawQueryString: "key=../secret",
+        requestContext: { http: { method: "GET" } },
+      },
+      deps
+    );
+    assert.equal(coverRes.statusCode, 404);
+    assert.deepEqual(JSON.parse(coverRes.body), { error: "COVER_NOT_FOUND" });
+
+    // Route-intent supports empty utterance fallback without hitting network
+    const intentRes = await handler(
+      {
+        rawPath: "/v1/ai/route-intent",
+        requestContext: { http: { method: "POST" } },
+        body: JSON.stringify({ utterance: "" }),
+      },
+      deps
+    );
+    assert.equal(intentRes.statusCode, 200);
+    assert.equal(JSON.parse(intentRes.body).intent, "save");
+
+    // Unexpected DB error returns 500 INTERNAL_ERROR without leaking message
+    const brokenStore = {
+      ...testStore,
+      getUserSpaces: () => {
+        throw new Error("FATAL: database cluster credentials rejected");
+      },
+    } as unknown as MemoraStore;
+
+    const loginRes = await routeRequest(
+      {
+        method: "POST",
+        path: "/v1/auth/sms/send",
+        query: new URLSearchParams(),
+        headers: {},
+        body: { phone: "+8613600000009" },
+      },
+      { store: testStore }
+    );
+    const verified = await routeRequest(
+      {
+        method: "POST",
+        path: "/v1/auth/sms/verify",
+        query: new URLSearchParams(),
+        headers: {},
+        body: { phone: "+8613600000009", code: (loginRes.body as { devCode: string }).devCode },
+      },
+      { store: testStore }
+    );
+    const token = (verified.body as { accessToken: string }).accessToken;
+
+    const crashRes = await routeRequest(
+      {
+        method: "GET",
+        path: "/v1/spaces",
+        query: new URLSearchParams(),
+        headers: { Authorization: `Bearer ${token}` },
+        body: {},
+      },
+      { store: brokenStore }
+    );
+    assert.equal(crashRes.status, 500);
+    assert.deepEqual(crashRes.body, { error: "INTERNAL_ERROR" });
+  });
+});

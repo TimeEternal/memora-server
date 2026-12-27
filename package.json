@@ -8,6 +8,8 @@
     "dev": "tsx watch src/index.ts",
     "start": "node dist/index.js",
     "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test tests",
     "test:ai": "tsx src/scripts/test-openrouter.ts"
   },
   "dependencies": {
