@@ -1,7 +1,8 @@
 import crypto from "node:crypto";
 import { DsqlSigner } from "@aws-sdk/dsql-signer";
-import pg from "pg";
+import type pg from "pg";
 import { env } from "../config/env.js";
+import { createDsqlClient } from "../services/aws-clients.js";
 import type {
   AssetRecord,
   ContextRecommendationItem,
@@ -16,39 +17,39 @@ import type {
   SpaceMemberRecord,
   SpaceRecord,
   SpaceRole,
+  SpaceType,
   UserRecord,
 } from "../types/domain.js";
+import { AppError } from "../utils/errors.js";
+import type {
+  ContextRecommendationInput,
+  CreateMemoryLinkInput,
+  MemoraStore,
+  RegisterAssetInput,
+  RegisterDevicePushTokenInput,
+  SyncSpaceResult,
+  UpsertMemoryInput,
+} from "./store.interface.js";
+import {
+  buildMergedMemoryRecord,
+  createMonotonicVersionGenerator,
+  DEFAULT_PERSONAL_SPACE_NAME,
+  DEFAULT_UNNAMED_SPACE_NAME,
+  DEFAULT_USER_NICKNAME,
+  INVITE_CODE_TTL_MS,
+  normalizePushTokenInput,
+  parseIsoTimestamp,
+  parseJsonOrNull,
+  rankContextRecommendations,
+  SHARED_SPACE_MAX_MEMBERS,
+  validateAssetRegistrationInput,
+} from "./store.utils.js";
 
-const { Client } = pg;
-
-function haversineMeters(lat1: number, lon1: number, lat2: number, lon2: number): number {
-  const R = 6371000;
-  const toRad = (deg: number) => (deg * Math.PI) / 180;
-  const dLat = toRad(lat2 - lat1);
-  const dLon = toRad(lon2 - lon1);
-  const a =
-    Math.sin(dLat / 2) ** 2 +
-    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
-  return Math.round(2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)));
-}
-
-function parseJsonOrNull<T>(raw: string | null | undefined): T | null {
-  if (!raw) return null;
-  try {
-    return JSON.parse(raw) as T;
-  } catch {
-    return null;
-  }
-}
-
-function nextSyncVersion(): number {
-  return Date.now();
-}
-
-export class DsqlStore {
+export class DsqlStore implements MemoraStore {
   private readonly hostname: string;
   private readonly region: string;
   private readonly signer: DsqlSigner;
+  private readonly nextSyncVersion = createMonotonicVersionGenerator();
 
   constructor(hostname: string, region: string) {
     this.hostname = hostname;
@@ -57,21 +58,27 @@ export class DsqlStore {
   }
 
   private async withClient<T>(fn: (client: pg.Client) => Promise<T>): Promise<T> {
-    const token = await this.signer.getDbConnectAdminAuthToken();
-    const client = new Client({
-      host: this.hostname,
-      port: 5432,
-      user: "admin",
-      database: "postgres",
-      password: token,
-      ssl: { rejectUnauthorized: true },
-    });
+    const client = await createDsqlClient(this.hostname, this.region, this.signer);
     await client.connect();
     try {
       return await fn(client);
     } finally {
       await client.end().catch(() => undefined);
     }
+  }
+
+  private async withTransaction<T>(fn: (client: pg.Client) => Promise<T>): Promise<T> {
+    return this.withClient(async (client) => {
+      await client.query("BEGIN");
+      try {
+        const result = await fn(client);
+        await client.query("COMMIT");
+        return result;
+      } catch (err) {
+        await client.query("ROLLBACK").catch(() => undefined);
+        throw err;
+      }
+    });
   }
 
   private mapSpace(row: Record<string, unknown>): SpaceRecord {
@@ -81,23 +88,27 @@ export class DsqlStore {
       name: String(row.name),
       spaceType: row.space_type === "shared" ? "shared" : "personal",
       inviteCode: row.invite_code ? String(row.invite_code) : undefined,
-      inviteExpiresAt: row.invite_expires_at ? new Date(String(row.invite_expires_at)).toISOString() : undefined,
+      inviteExpiresAt: row.invite_expires_at ? parseIsoTimestamp(row.invite_expires_at) : undefined,
       syncVersion: Number(row.sync_version ?? 1),
       isDeleted: Boolean(row.is_deleted),
-      createdAt: new Date(String(row.created_at)).toISOString(),
-      updatedAt: new Date(String(row.updated_at)).toISOString(),
+      createdAt: parseIsoTimestamp(row.created_at),
+      updatedAt: parseIsoTimestamp(row.updated_at),
     };
   }
 
   private mapMemory(row: Record<string, unknown>): MemoryRecord {
-    const hasLoc =
-      row.location_name || row.business_district || row.latitude !== null || row.longitude !== null;
+    const hasLoc = Boolean(
+      row.location_name ||
+        row.business_district ||
+        row.latitude != null ||
+        row.longitude != null
+    );
     const location: LocationContext | null = hasLoc
       ? {
           locationName: row.location_name ? String(row.location_name) : null,
           businessDistrict: row.business_district ? String(row.business_district) : null,
-          latitude: row.latitude !== null && row.latitude !== undefined ? Number(row.latitude) : null,
-          longitude: row.longitude !== null && row.longitude !== undefined ? Number(row.longitude) : null,
+          latitude: row.latitude != null ? Number(row.latitude) : null,
+          longitude: row.longitude != null ? Number(row.longitude) : null,
           geofenceRadiusMeters: Number(row.geofence_radius_m ?? 500),
           geofenceEnabled: Boolean(row.geofence_enabled),
         }
@@ -109,7 +120,7 @@ export class DsqlStore {
       threadId: row.thread_id ? String(row.thread_id) : null,
       creatorId: String(row.creator_id),
       lifecycle: (row.lifecycle as MemoryLifecycle) || "active",
-      expireArchiveAt: row.expire_archive_at ? new Date(String(row.expire_archive_at)).toISOString() : null,
+      expireArchiveAt: row.expire_archive_at ? parseIsoTimestamp(row.expire_archive_at) : null,
       title: String(row.title ?? ""),
       userNote: String(row.user_note ?? ""),
       attachedUrl: row.attached_url ? String(row.attached_url) : null,
@@ -117,8 +128,8 @@ export class DsqlStore {
       aiFields: parseJsonOrNull<ExtractedFields>(row.ai_fields_json as string | null),
       userFields: parseJsonOrNull<Partial<ExtractedFields>>(row.user_fields_json as string | null),
       syncVersion: Number(row.sync_version ?? 1),
-      createdAt: new Date(String(row.created_at)).toISOString(),
-      updatedAt: new Date(String(row.updated_at)).toISOString(),
+      createdAt: parseIsoTimestamp(row.created_at),
+      updatedAt: parseIsoTimestamp(row.updated_at),
     };
   }
 
@@ -127,7 +138,7 @@ export class DsqlStore {
     identifier: string,
     defaultNickname?: string
   ): Promise<{ user: UserRecord; isNewUser: boolean; defaultSpace: SpaceRecord }> {
-    return this.withClient(async (db) => {
+    return this.withTransaction(async (db) => {
       const existing = await db.query(
         `SELECT u.user_id, u.nickname, u.avatar_key, u.status, u.created_at, u.updated_at
          FROM user_identities ui
@@ -138,14 +149,14 @@ export class DsqlStore {
       );
 
       if (existing.rows.length > 0) {
-        const r = existing.rows[0];
+        const r = existing.rows[0] as Record<string, unknown>;
         const user: UserRecord = {
           userId: String(r.user_id),
           nickname: String(r.nickname),
           avatarKey: r.avatar_key ? String(r.avatar_key) : undefined,
           status: "active",
-          createdAt: new Date(String(r.created_at)).toISOString(),
-          updatedAt: new Date(String(r.updated_at)).toISOString(),
+          createdAt: parseIsoTimestamp(r.created_at),
+          updatedAt: parseIsoTimestamp(r.updated_at),
         };
         const spacesRes = await db.query(
           `SELECT s.* FROM spaces s
@@ -156,14 +167,14 @@ export class DsqlStore {
         );
         const defaultSpace =
           spacesRes.rows.length > 0
-            ? this.mapSpace(spacesRes.rows[0])
-            : await this.createSpaceWithClient(db, user.userId, "我的拾忆", "personal");
+            ? this.mapSpace(spacesRes.rows[0] as Record<string, unknown>)
+            : await this.createSpaceWithClient(db, user.userId, DEFAULT_PERSONAL_SPACE_NAME, "personal");
         return { user, isNewUser: false, defaultSpace };
       }
 
       const now = new Date().toISOString();
       const userId = crypto.randomUUID();
-      const nickname = defaultNickname || "拾忆用户";
+      const nickname = defaultNickname || DEFAULT_USER_NICKNAME;
       await db.query(
         `INSERT INTO users (user_id, nickname, status, created_at, updated_at)
          VALUES ($1, $2, 'active', $3, $3)`,
@@ -175,7 +186,12 @@ export class DsqlStore {
         [crypto.randomUUID(), userId, provider, identifier, now]
       );
 
-      const defaultSpace = await this.createSpaceWithClient(db, userId, "我的拾忆", "personal");
+      const defaultSpace = await this.createSpaceWithClient(
+        db,
+        userId,
+        DEFAULT_PERSONAL_SPACE_NAME,
+        "personal"
+      );
       return {
         user: { userId, nickname, status: "active", createdAt: now, updatedAt: now },
         isNewUser: true,
@@ -188,22 +204,21 @@ export class DsqlStore {
     db: pg.Client,
     ownerId: string,
     name: string,
-    spaceType: "personal" | "shared"
+    spaceType: SpaceType
   ): Promise<SpaceRecord> {
     const now = new Date().toISOString();
     const spaceId = crypto.randomUUID();
+    const spaceName = name.trim() || DEFAULT_UNNAMED_SPACE_NAME;
     const inviteCode =
       spaceType === "shared" ? crypto.randomBytes(4).toString("hex").toUpperCase() : null;
     const inviteExpiresAt =
-      spaceType === "shared"
-        ? new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString()
-        : null;
-    const syncVer = nextSyncVersion();
+      spaceType === "shared" ? new Date(Date.now() + INVITE_CODE_TTL_MS).toISOString() : null;
+    const syncVer = this.nextSyncVersion();
 
     await db.query(
       `INSERT INTO spaces (space_id, owner_id, name, space_type, invite_code, invite_expires_at, sync_version, is_deleted, created_at, updated_at)
        VALUES ($1, $2, $3, $4, $5, $6, $7, FALSE, $8, $8)`,
-      [spaceId, ownerId, name.trim() || "未命名空间", spaceType, inviteCode, inviteExpiresAt, syncVer, now]
+      [spaceId, ownerId, spaceName, spaceType, inviteCode, inviteExpiresAt, syncVer, now]
     );
     await db.query(
       `INSERT INTO space_members (space_id, user_id, role, status, joined_at, updated_at)
@@ -214,7 +229,7 @@ export class DsqlStore {
     return {
       spaceId,
       ownerId,
-      name: name.trim() || "未命名空间",
+      name: spaceName,
       spaceType,
       inviteCode: inviteCode ?? undefined,
       inviteExpiresAt: inviteExpiresAt ?? undefined,
@@ -228,9 +243,9 @@ export class DsqlStore {
   async createSpace(
     ownerId: string,
     name: string,
-    spaceType: "personal" | "shared"
+    spaceType: SpaceType
   ): Promise<SpaceRecord> {
-    return this.withClient((db) => this.createSpaceWithClient(db, ownerId, name, spaceType));
+    return this.withTransaction((db) => this.createSpaceWithClient(db, ownerId, name, spaceType));
   }
 
   async getUserSpaces(userId: string): Promise<SpaceRecord[]> {
@@ -242,7 +257,7 @@ export class DsqlStore {
          ORDER BY s.created_at ASC`,
         [userId]
       );
-      return res.rows.map((r) => this.mapSpace(r));
+      return res.rows.map((r) => this.mapSpace(r as Record<string, unknown>));
     });
   }
 
@@ -250,16 +265,22 @@ export class DsqlStore {
     userId: string,
     inviteCode: string
   ): Promise<{ space: SpaceRecord; member: SpaceMemberRecord }> {
-    return this.withClient(async (db) => {
-      const code = inviteCode.trim().toUpperCase();
+    const code = inviteCode.trim().toUpperCase();
+    if (!code) {
+      throw new AppError(404, "INVITE_CODE_NOT_FOUND");
+    }
+
+    return this.withTransaction(async (db) => {
       const sRes = await db.query(
         `SELECT * FROM spaces WHERE invite_code = $1 AND space_type = 'shared' AND is_deleted = FALSE LIMIT 1`,
         [code]
       );
-      if (sRes.rows.length === 0) throw new Error("INVITE_CODE_NOT_FOUND");
-      const space = this.mapSpace(sRes.rows[0]);
+      if (sRes.rows.length === 0) {
+        throw new AppError(404, "INVITE_CODE_NOT_FOUND");
+      }
+      const space = this.mapSpace(sRes.rows[0] as Record<string, unknown>);
       if (space.inviteExpiresAt && Date.now() > Date.parse(space.inviteExpiresAt)) {
-        throw new Error("INVITE_CODE_EXPIRED");
+        throw new AppError(400, "INVITE_CODE_EXPIRED");
       }
 
       const now = new Date().toISOString();
@@ -268,21 +289,27 @@ export class DsqlStore {
         [space.spaceId, userId]
       );
 
+      const existingRow = existingMem.rows[0] as Record<string, unknown> | undefined;
+      const isAlreadyActive = existingRow?.status === "active";
+
+      if (!isAlreadyActive) {
+        const countRes = await db.query(
+          `SELECT COUNT(*) AS cnt FROM space_members WHERE space_id = $1 AND status = 'active'`,
+          [space.spaceId]
+        );
+        if (Number((countRes.rows[0] as Record<string, unknown>).cnt) >= SHARED_SPACE_MAX_MEMBERS) {
+          throw new AppError(400, "SHARED_SPACE_MEMBER_LIMIT_REACHED");
+        }
+      }
+
       let role: SpaceRole = "editor";
-      if (existingMem.rows.length > 0) {
-        role = (existingMem.rows[0].role as SpaceRole) || "editor";
+      if (existingRow) {
+        role = (existingRow.role as SpaceRole) || "editor";
         await db.query(
           `UPDATE space_members SET status = 'active', updated_at = $3 WHERE space_id = $1 AND user_id = $2`,
           [space.spaceId, userId, now]
         );
       } else {
-        const countRes = await db.query(
-          `SELECT COUNT(*) AS cnt FROM space_members WHERE space_id = $1 AND status = 'active'`,
-          [space.spaceId]
-        );
-        if (Number(countRes.rows[0].cnt) >= 20) {
-          throw new Error("SHARED_SPACE_MEMBER_LIMIT_REACHED");
-        }
         await db.query(
           `INSERT INTO space_members (space_id, user_id, role, status, joined_at, updated_at)
            VALUES ($1, $2, 'editor', 'active', $3, $3)`,
@@ -290,7 +317,7 @@ export class DsqlStore {
         );
       }
 
-      const syncVer = nextSyncVersion();
+      const syncVer = this.nextSyncVersion();
       await db.query(
         `UPDATE spaces SET sync_version = $2, updated_at = $3 WHERE space_id = $1`,
         [space.spaceId, syncVer, now]
@@ -300,7 +327,14 @@ export class DsqlStore {
 
       return {
         space,
-        member: { spaceId: space.spaceId, userId, role, status: "active", joinedAt: now, updatedAt: now },
+        member: {
+          spaceId: space.spaceId,
+          userId,
+          role,
+          status: "active",
+          joinedAt: existingRow?.joined_at ? parseIsoTimestamp(existingRow.joined_at) : now,
+          updatedAt: now,
+        },
       };
     });
   }
@@ -316,77 +350,50 @@ export class DsqlStore {
       [spaceId, userId]
     );
     if (res.rows.length === 0 || !allowedRoles.includes(res.rows[0].role as SpaceRole)) {
-      throw new Error("FORBIDDEN_SPACE_ACCESS");
+      throw new AppError(403, "FORBIDDEN_SPACE_ACCESS");
     }
   }
 
-  async assertSpaceRole(spaceId: string, userId: string, allowedRoles: SpaceRole[]): Promise<void> {
+  async assertSpaceRole(
+    spaceId: string,
+    userId: string,
+    allowedRoles: SpaceRole[]
+  ): Promise<void> {
     await this.withClient((db) => this.assertSpaceRoleWithClient(db, spaceId, userId, allowedRoles));
   }
 
-  async upsertMemory(
-    userId: string,
-    input: {
-      memoryId?: string;
-      spaceId: string;
-      threadId?: string | null;
-      lifecycle?: MemoryLifecycle;
-      expireArchiveAt?: string | null;
-      title?: string;
-      userNote?: string;
-      attachedUrl?: string | null;
-      location?: LocationContext | null;
-      aiFields?: ExtractedFields | null;
-      userFields?: Partial<ExtractedFields> | null;
-    }
-  ): Promise<MemoryRecord> {
-    return this.withClient(async (db) => {
+  async upsertMemory(userId: string, input: UpsertMemoryInput): Promise<MemoryRecord> {
+    return this.withTransaction(async (db) => {
       await this.assertSpaceRoleWithClient(db, input.spaceId, userId, ["owner", "editor"]);
       const now = new Date().toISOString();
       const id = input.memoryId || crypto.randomUUID();
       const existingRes = await db.query(`SELECT * FROM memories WHERE memory_id = $1 LIMIT 1`, [id]);
-      const existing = existingRes.rows.length > 0 ? this.mapMemory(existingRes.rows[0]) : undefined;
+      const existing =
+        existingRes.rows.length > 0
+          ? this.mapMemory(existingRes.rows[0] as Record<string, unknown>)
+          : undefined;
 
-      if (existing && existing.lifecycle === "deleted" && input.lifecycle !== "deleted") {
-        throw new Error("MEMORY_ALREADY_DELETED");
-      }
-
-      const mergedUserFields =
-        input.userFields !== undefined
-          ? { ...(existing?.userFields ?? {}), ...(input.userFields ?? {}) }
-          : existing?.userFields ?? null;
-      const loc = input.location !== undefined ? input.location : existing?.location ?? null;
-      const syncVer = nextSyncVersion();
-
-      const record: MemoryRecord = {
-        memoryId: id,
-        spaceId: input.spaceId,
-        threadId: input.threadId !== undefined ? input.threadId : existing?.threadId ?? null,
-        creatorId: existing?.creatorId ?? userId,
-        lifecycle: input.lifecycle ?? existing?.lifecycle ?? "active",
-        expireArchiveAt:
-          input.expireArchiveAt !== undefined ? input.expireArchiveAt : existing?.expireArchiveAt ?? null,
-        title: input.title !== undefined ? input.title : existing?.title ?? "",
-        userNote: input.userNote !== undefined ? input.userNote : existing?.userNote ?? "",
-        attachedUrl: input.attachedUrl !== undefined ? input.attachedUrl : existing?.attachedUrl ?? null,
-        location: loc,
-        aiFields: input.aiFields !== undefined ? input.aiFields : existing?.aiFields ?? null,
-        userFields: mergedUserFields,
-        syncVersion: syncVer,
-        createdAt: existing?.createdAt ?? now,
-        updatedAt: now,
-      };
+      const record = buildMergedMemoryRecord({
+        id,
+        userId,
+        input,
+        existing,
+        syncVersion: this.nextSyncVersion(),
+        now,
+      });
+      const loc = record.location;
 
       if (existing) {
         await db.query(
           `UPDATE memories SET
-            thread_id = $2, lifecycle = $3, expire_archive_at = $4, title = $5, user_note = $6,
-            attached_url = $7, location_name = $8, business_district = $9, latitude = $10, longitude = $11,
-            geofence_radius_m = $12, geofence_enabled = $13, ai_fields_json = $14, user_fields_json = $15,
-            sync_version = $16, updated_at = $17
-           WHERE memory_id = $1`,
+            thread_id = $3, lifecycle = $4, expire_archive_at = $5, title = $6, user_note = $7,
+            attached_url = $8, location_name = $9, business_district = $10, latitude = $11, longitude = $12,
+            geofence_radius_m = $13, geofence_enabled = $14, ai_fields_json = $15, user_fields_json = $16,
+            sync_version = $17, updated_at = $18
+           WHERE memory_id = $1 AND space_id = $2`,
           [
             record.memoryId,
+            record.spaceId,
             record.threadId,
             record.lifecycle,
             record.expireArchiveAt,
@@ -443,10 +450,8 @@ export class DsqlStore {
     });
   }
 
-  async registerAsset(
-    userId: string,
-    input: Omit<AssetRecord, "assetId" | "auditStatus" | "createdAt"> & { assetId?: string }
-  ): Promise<AssetRecord> {
+  async registerAsset(userId: string, input: RegisterAssetInput): Promise<AssetRecord> {
+    validateAssetRegistrationInput(input);
     return this.withClient(async (db) => {
       await this.assertSpaceRoleWithClient(db, input.spaceId, userId, ["owner", "editor"]);
       const now = new Date().toISOString();
@@ -474,33 +479,30 @@ export class DsqlStore {
     });
   }
 
-  async createMemoryLink(
-    userId: string,
-    input: {
-      spaceId: string;
-      fromMemoryId: string;
-      toMemoryId: string;
-      relationType: MemoryRelationType;
-      source?: "user" | "ai_suggested";
-      confirmed?: boolean;
+  async createMemoryLink(userId: string, input: CreateMemoryLinkInput): Promise<MemoryLinkRecord> {
+    if (!input.fromMemoryId || !input.toMemoryId || input.fromMemoryId === input.toMemoryId) {
+      throw new AppError(400, "INVALID_MEMORY_LINK");
     }
-  ): Promise<MemoryLinkRecord> {
-    return this.withClient(async (db) => {
+
+    return this.withTransaction(async (db) => {
       await this.assertSpaceRoleWithClient(db, input.spaceId, userId, ["owner", "editor"]);
       const mems = await db.query(
         `SELECT memory_id, thread_id FROM memories WHERE space_id = $1 AND memory_id IN ($2, $3)`,
         [input.spaceId, input.fromMemoryId, input.toMemoryId]
       );
-      if (mems.rows.length < 2) throw new Error("LINK_TARGET_NOT_FOUND_IN_SPACE");
+      if (mems.rows.length < 2) {
+        throw new AppError(404, "LINK_TARGET_NOT_FOUND_IN_SPACE");
+      }
 
       const existingThread = mems.rows.find((r) => r.thread_id)?.thread_id as string | undefined;
       const threadId = existingThread || crypto.randomUUID();
-      const syncVer = nextSyncVersion();
+      const syncVer = this.nextSyncVersion();
       const now = new Date().toISOString();
 
       await db.query(
-        `UPDATE memories SET thread_id = $1, sync_version = $2, updated_at = $3 WHERE memory_id IN ($4, $5)`,
-        [threadId, syncVer, now, input.fromMemoryId, input.toMemoryId]
+        `UPDATE memories SET thread_id = $1, sync_version = $2, updated_at = $3
+         WHERE space_id = $4 AND memory_id IN ($5, $6)`,
+        [threadId, syncVer, now, input.spaceId, input.fromMemoryId, input.toMemoryId]
       );
 
       const linkId = crypto.randomUUID();
@@ -542,70 +544,73 @@ export class DsqlStore {
     userId: string,
     spaceId: string,
     sinceCursor: number
-  ): Promise<{
-    nextCursor: number;
-    memories: MemoryRecord[];
-    assets: AssetRecord[];
-    links: MemoryLinkRecord[];
-    members: SpaceMemberRecord[];
-  }> {
+  ): Promise<SyncSpaceResult> {
     return this.withClient(async (db) => {
       await this.assertSpaceRoleWithClient(db, spaceId, userId, ["owner", "editor", "viewer"]);
       const memRes = await db.query(
         `SELECT * FROM memories WHERE space_id = $1 AND sync_version > $2 ORDER BY sync_version ASC`,
         [spaceId, sinceCursor]
       );
-      const memories = memRes.rows.map((r) => this.mapMemory(r));
+      const memories = memRes.rows.map((r) => this.mapMemory(r as Record<string, unknown>));
 
       const assetRes = await db.query(
         `SELECT * FROM assets WHERE space_id = $1 ORDER BY created_at DESC LIMIT 200`,
         [spaceId]
       );
-      const assets: AssetRecord[] = assetRes.rows.map((r) => ({
-        assetId: String(r.asset_id),
-        memoryId: String(r.memory_id),
-        spaceId: String(r.space_id),
-        sha256: String(r.sha256),
-        s3OriginalKey: String(r.s3_original_key),
-        s3ThumbKey: r.s3_thumb_key ? String(r.s3_thumb_key) : undefined,
-        mimeType: String(r.mime_type),
-        byteSize: Number(r.byte_size),
-        ocrText: String(r.ocr_text ?? ""),
-        auditStatus: (r.audit_status as "pending" | "pass" | "block") || "pass",
-        capturedAt: r.captured_at ? new Date(String(r.captured_at)).toISOString() : undefined,
-        createdAt: new Date(String(r.created_at)).toISOString(),
-      }));
+      const assets: AssetRecord[] = assetRes.rows.map((row) => {
+        const r = row as Record<string, unknown>;
+        return {
+          assetId: String(r.asset_id),
+          memoryId: String(r.memory_id),
+          spaceId: String(r.space_id),
+          sha256: String(r.sha256),
+          s3OriginalKey: String(r.s3_original_key),
+          s3ThumbKey: r.s3_thumb_key ? String(r.s3_thumb_key) : undefined,
+          mimeType: String(r.mime_type),
+          byteSize: Number(r.byte_size),
+          ocrText: String(r.ocr_text ?? ""),
+          auditStatus: (r.audit_status as "pending" | "pass" | "block") || "pass",
+          capturedAt: r.captured_at ? parseIsoTimestamp(r.captured_at) : undefined,
+          createdAt: parseIsoTimestamp(r.created_at),
+        };
+      });
 
       const linkRes = await db.query(
         `SELECT * FROM memory_links WHERE space_id = $1 AND sync_version > $2 ORDER BY sync_version ASC`,
         [spaceId, sinceCursor]
       );
-      const links: MemoryLinkRecord[] = linkRes.rows.map((r) => ({
-        linkId: String(r.link_id),
-        spaceId: String(r.space_id),
-        fromMemoryId: String(r.from_memory_id),
-        toMemoryId: String(r.to_memory_id),
-        relationType: r.relation_type as MemoryRelationType,
-        source: r.source === "ai_suggested" ? "ai_suggested" : "user",
-        confirmed: Boolean(r.confirmed),
-        isDeleted: Boolean(r.is_deleted),
-        syncVersion: Number(r.sync_version),
-        createdAt: new Date(String(r.created_at)).toISOString(),
-        updatedAt: new Date(String(r.updated_at)).toISOString(),
-      }));
+      const links: MemoryLinkRecord[] = linkRes.rows.map((row) => {
+        const r = row as Record<string, unknown>;
+        return {
+          linkId: String(r.link_id),
+          spaceId: String(r.space_id),
+          fromMemoryId: String(r.from_memory_id),
+          toMemoryId: String(r.to_memory_id),
+          relationType: r.relation_type as MemoryRelationType,
+          source: r.source === "ai_suggested" ? "ai_suggested" : "user",
+          confirmed: Boolean(r.confirmed),
+          isDeleted: Boolean(r.is_deleted),
+          syncVersion: Number(r.sync_version),
+          createdAt: parseIsoTimestamp(r.created_at),
+          updatedAt: parseIsoTimestamp(r.updated_at),
+        };
+      });
 
       const memsRes = await db.query(
         `SELECT * FROM space_members WHERE space_id = $1 AND status = 'active'`,
         [spaceId]
       );
-      const members: SpaceMemberRecord[] = memsRes.rows.map((r) => ({
-        spaceId: String(r.space_id),
-        userId: String(r.user_id),
-        role: r.role as SpaceRole,
-        status: "active",
-        joinedAt: new Date(String(r.joined_at)).toISOString(),
-        updatedAt: new Date(String(r.updated_at)).toISOString(),
-      }));
+      const members: SpaceMemberRecord[] = memsRes.rows.map((row) => {
+        const r = row as Record<string, unknown>;
+        return {
+          spaceId: String(r.space_id),
+          userId: String(r.user_id),
+          role: r.role as SpaceRole,
+          status: "active",
+          joinedAt: parseIsoTimestamp(r.joined_at),
+          updatedAt: parseIsoTimestamp(r.updated_at),
+        };
+      });
 
       const nextCursor = Math.max(
         sinceCursor,
@@ -618,42 +623,47 @@ export class DsqlStore {
 
   async registerDevicePushToken(
     userId: string,
-    input: {
-      deviceId: string;
-      pushToken: string;
-      proactivePushEnabled?: boolean;
-      dailyPushCap?: number;
-    }
+    input: RegisterDevicePushTokenInput
   ): Promise<DevicePushTokenRecord> {
-    if (!input.deviceId || !input.pushToken) {
-      throw new Error("INVALID_PUSH_TOKEN_PAYLOAD");
-    }
-    return this.withClient(async (db) => {
+    const normalized = normalizePushTokenInput(input);
+    return this.withTransaction(async (db) => {
       const now = new Date().toISOString();
-      const cap = Math.min(Math.max(Number(input.dailyPushCap ?? 3), 0), 5);
-      const enabled = input.proactivePushEnabled !== false;
       const existing = await db.query(
         `SELECT device_id FROM device_push_tokens WHERE device_id = $1 LIMIT 1`,
-        [input.deviceId.trim()]
+        [normalized.deviceId]
       );
       if (existing.rows.length > 0) {
         await db.query(
           `UPDATE device_push_tokens SET user_id = $2, push_token = $3, proactive_push_enabled = $4, daily_push_cap = $5, updated_at = $6 WHERE device_id = $1`,
-          [input.deviceId.trim(), userId, input.pushToken.trim(), enabled, cap, now]
+          [
+            normalized.deviceId,
+            userId,
+            normalized.pushToken,
+            normalized.proactivePushEnabled,
+            normalized.dailyPushCap,
+            now,
+          ]
         );
       } else {
         await db.query(
           `INSERT INTO device_push_tokens (device_id, user_id, push_token, platform, proactive_push_enabled, daily_push_cap, updated_at)
            VALUES ($1, $2, $3, 'harmonyos', $4, $5, $6)`,
-          [input.deviceId.trim(), userId, input.pushToken.trim(), enabled, cap, now]
+          [
+            normalized.deviceId,
+            userId,
+            normalized.pushToken,
+            normalized.proactivePushEnabled,
+            normalized.dailyPushCap,
+            now,
+          ]
         );
       }
       return {
-        deviceId: input.deviceId.trim(),
+        deviceId: normalized.deviceId,
         userId,
-        pushToken: input.pushToken.trim(),
-        proactivePushEnabled: enabled,
-        dailyPushCap: cap,
+        pushToken: normalized.pushToken,
+        proactivePushEnabled: normalized.proactivePushEnabled,
+        dailyPushCap: normalized.dailyPushCap,
         updatedAt: now,
       };
     });
@@ -661,12 +671,7 @@ export class DsqlStore {
 
   async computeContextRecommendations(
     userId: string,
-    input: {
-      businessDistrict?: string;
-      latitude?: number;
-      longitude?: number;
-      limit?: number;
-    }
+    input: ContextRecommendationInput
   ): Promise<ContextRecommendationItem[]> {
     return this.withClient(async (db) => {
       const res = await db.query(
@@ -678,78 +683,16 @@ export class DsqlStore {
          ORDER BY mem.updated_at DESC LIMIT 200`,
         [userId]
       );
-
-      const results: ContextRecommendationItem[] = [];
-      const maxItems = Math.min(Math.max(Number(input.limit ?? 3), 1), 10);
-
-      for (const row of res.rows) {
-        const mem = this.mapMemory(row);
-        const loc = mem.location;
-        if (loc && loc.geofenceEnabled) {
-          let distanceMeters: number | undefined;
-          let matched = false;
-          if (
-            typeof input.latitude === "number" &&
-            typeof input.longitude === "number" &&
-            typeof loc.latitude === "number" &&
-            typeof loc.longitude === "number"
-          ) {
-            distanceMeters = haversineMeters(
-              input.latitude,
-              input.longitude,
-              loc.latitude,
-              loc.longitude
-            );
-            if (distanceMeters <= (loc.geofenceRadiusMeters ?? 500)) {
-              matched = true;
-            }
-          } else if (
-            input.businessDistrict &&
-            loc.businessDistrict &&
-            loc.businessDistrict.includes(input.businessDistrict)
-          ) {
-            matched = true;
-          }
-          if (matched) {
-            results.push({
-              memoryId: mem.memoryId,
-              spaceId: mem.spaceId,
-              title: mem.title,
-              userNote: mem.userNote,
-              triggerType: "geofence",
-              distanceMeters,
-              pushTitle: `到达${loc.businessDistrict || loc.locationName || "附近"}`,
-              pushBody: `想起你存过的《${mem.title}》，点此查看原图`,
-            });
-            continue;
-          }
-        }
-        if (mem.aiFields?.bookingDeadline || mem.aiFields?.expiryDate) {
-          results.push({
-            memoryId: mem.memoryId,
-            spaceId: mem.spaceId,
-            title: mem.title,
-            userNote: mem.userNote,
-            triggerType: "deadline",
-            pushTitle: "行动时机提醒",
-            pushBody: `《${mem.title}》有期限/预约要求，点此核对原图`,
-          });
-        }
-      }
-
-      results.sort((a, b) => {
-        if (a.triggerType !== b.triggerType) {
-          return a.triggerType === "geofence" ? -1 : 1;
-        }
-        return (a.distanceMeters ?? 999999) - (b.distanceMeters ?? 999999);
-      });
-      return results.slice(0, maxItems);
+      const memories = res.rows.map((row) => this.mapMemory(row as Record<string, unknown>));
+      return rankContextRecommendations(memories, input);
     });
   }
 
   async deleteAccount(userId: string): Promise<{ deletedObjectKeys: string[] }> {
-    return this.withClient(async (db) => {
-      const ownedSpaces = await db.query(`SELECT space_id FROM spaces WHERE owner_id = $1`, [userId]);
+    return this.withTransaction(async (db) => {
+      const ownedSpaces = await db.query(`SELECT space_id FROM spaces WHERE owner_id = $1`, [
+        userId,
+      ]);
       const spaceIds = ownedSpaces.rows.map((r) => String(r.space_id));
       const deletedObjectKeys: string[] = [];
 
@@ -762,6 +705,7 @@ export class DsqlStore {
           if (a.s3_original_key) deletedObjectKeys.push(String(a.s3_original_key));
           if (a.s3_thumb_key) deletedObjectKeys.push(String(a.s3_thumb_key));
         }
+        await db.query(`DELETE FROM reminders WHERE space_id = $1`, [sid]);
         await db.query(`DELETE FROM assets WHERE space_id = $1`, [sid]);
         await db.query(`DELETE FROM memory_links WHERE space_id = $1`, [sid]);
         await db.query(`DELETE FROM memories WHERE space_id = $1`, [sid]);
@@ -769,6 +713,7 @@ export class DsqlStore {
         await db.query(`DELETE FROM spaces WHERE space_id = $1`, [sid]);
       }
 
+      await db.query(`DELETE FROM reminders WHERE user_id = $1`, [userId]);
       await db.query(`DELETE FROM device_push_tokens WHERE user_id = $1`, [userId]);
       await db.query(`DELETE FROM space_members WHERE user_id = $1`, [userId]);
       await db.query(`DELETE FROM user_identities WHERE user_id = $1`, [userId]);

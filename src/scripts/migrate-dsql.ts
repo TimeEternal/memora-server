@@ -1,36 +1,19 @@
 import fs from "node:fs";
 import path from "node:path";
-import { DsqlSigner } from "@aws-sdk/dsql-signer";
-import pg from "pg";
+import { fileURLToPath } from "node:url";
 import { env } from "../config/env.js";
+import { createDsqlClient } from "../services/aws-clients.js";
 
-const { Client } = pg;
-
-async function main() {
-  const endpoint = process.env.DSQL_CLUSTER_ENDPOINT || env.dsqlClusterEndpoint;
-  const region = process.env.AWS_REGION || env.awsRegion;
-  if (!endpoint) {
-    throw new Error("DSQL_CLUSTER_ENDPOINT is required");
+function resolveMigrationSqlPath(): string {
+  const relativeToModule = fileURLToPath(new URL("../../sql/001_init.sql", import.meta.url));
+  if (fs.existsSync(relativeToModule)) {
+    return relativeToModule;
   }
+  return path.resolve(process.cwd(), "sql", "001_init.sql");
+}
 
-  const signer = new DsqlSigner({ hostname: endpoint, region });
-  const token = await signer.getDbConnectAdminAuthToken();
-
-  const client = new Client({
-    host: endpoint,
-    port: 5432,
-    user: "admin",
-    database: "postgres",
-    password: token,
-    ssl: { rejectUnauthorized: true },
-  });
-
-  await client.connect();
-  console.log(`Connected to Aurora DSQL: ${endpoint}`);
-
-  const sqlPath = path.resolve(process.cwd(), "sql", "001_init.sql");
-  const rawSql = fs.readFileSync(sqlPath, "utf8");
-  const statements = rawSql
+function splitSqlStatements(rawSql: string): string[] {
+  return rawSql
     .split(";")
     .map((s) =>
       s
@@ -40,22 +23,45 @@ async function main() {
         .trim()
     )
     .filter(Boolean);
+}
 
-  for (let i = 0; i < statements.length; i++) {
-    const stmt = statements[i];
-    const header = stmt.split("\n")[0].slice(0, 72);
-    await client.query(stmt);
-    console.log(`[${i + 1}/${statements.length}] OK: ${header}`);
+async function main() {
+  const endpoint = process.env.DSQL_CLUSTER_ENDPOINT?.trim() || env.dsqlClusterEndpoint;
+  const region = process.env.AWS_REGION?.trim() || env.awsRegion;
+  if (!endpoint) {
+    throw new Error("DSQL_CLUSTER_ENDPOINT is required");
   }
 
-  const tables = await client.query(
-    "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name"
-  );
-  console.log(
-    "Verified tables:",
-    tables.rows.map((r: { table_name: string }) => r.table_name).join(", ")
-  );
-  await client.end();
+  const client = await createDsqlClient(endpoint, region, undefined, {
+    connectionTimeoutMillis: 10_000,
+    queryTimeoutMillis: 30_000,
+  });
+
+  await client.connect();
+  try {
+    console.log(`Connected to Aurora DSQL: ${endpoint}`);
+
+    const sqlPath = resolveMigrationSqlPath();
+    const rawSql = fs.readFileSync(sqlPath, "utf8");
+    const statements = splitSqlStatements(rawSql);
+
+    for (let i = 0; i < statements.length; i++) {
+      const stmt = statements[i];
+      const header = stmt.split("\n")[0].slice(0, 72);
+      await client.query(stmt);
+      console.log(`[${i + 1}/${statements.length}] OK: ${header}`);
+    }
+
+    const tables = await client.query(
+      "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name"
+    );
+    console.log(
+      "Verified tables:",
+      tables.rows.map((r: { table_name: string }) => r.table_name).join(", ")
+    );
+  } finally {
+    await client.end().catch(() => undefined);
+  }
 }
 
 main().catch((err) => {
