@@ -1,3 +1,5 @@
+import { fetchJsonWithTimeout, MEMORA_BOT_UA } from "../utils/http.js";
+
 /**
  * High-Accuracy Scenic Spot & Landmark POI Resolver (Zero API Key).
  *
@@ -5,8 +7,8 @@
  * 1. Validate coordinates (reject NaN, out-of-range, Null Island 0,0) and strip numeric codes like "0571".
  * 2. Primary Landmark Source: Chinese Wikipedia Geosearch API (zh.wikipedia.org/w/api.php)
  *    - Returns iconic scenic spots, temples, museums, towers, parks, historic sites in ~250ms
- *    - Naturally excludes random elementary schools, alleys, and raw street numbers!
- *    - Converts Traditional Chinese Wikipedia titles to Simplified Chinese via variant=zh-cn!
+ *    - Naturally excludes random elementary schools, alleys, and raw street numbers
+ *    - Converts Traditional Chinese Wikipedia titles to Simplified Chinese via variant=zh-cn
  * 3. Secondary Fallback: Nominatim Reverse (filtered strictly against schools/streets/hutongs/alleys).
  */
 
@@ -38,7 +40,22 @@ export interface ResolvedPoiResult {
   source: "wikipedia_geo" | "nominatim" | "fallback";
 }
 
-function cleanStreetAddress(raw: string): string {
+export interface WikiGeoItem {
+  pageid?: number;
+  title?: string;
+  dist?: number;
+}
+
+export interface NominatimReversePayload {
+  name?: string;
+  display_name?: string;
+  address?: Record<string, string>;
+}
+
+const WIKI_GEO_TIMEOUT_MS = 3200;
+const NOMINATIM_TIMEOUT_MS = 2800;
+
+export function cleanStreetAddress(raw: string): string {
   const s = raw.trim().replace(/^中国/, "");
   if (!s || /^\d+$/.test(s)) {
     return "";
@@ -46,7 +63,7 @@ function cleanStreetAddress(raw: string): string {
   return s;
 }
 
-function isNonLandmarkNoise(name: string): boolean {
+export function isNonLandmarkNoise(name: string): boolean {
   const s = name.trim();
   if (s.length < 2 || /^\d+$/.test(s)) {
     return true;
@@ -58,14 +75,14 @@ function isNonLandmarkNoise(name: string): boolean {
   if (/(小学|中学|幼儿园|街道办事处|居委会|社区|派出所|政府|区$|市$|省$)/.test(s)) {
     return true;
   }
-  // Reject Wikipedia historical news/event articles geolocated near landmarks (e.g. "2014年跨年夜...踩踏事件")
+  // Reject Wikipedia historical news/event articles geolocated near landmarks
   if (/(事件|事故|惨案|火灾|战争|起义|战役|运动|遇袭|\d{4}年)/.test(s)) {
     return true;
   }
   return false;
 }
 
-function inferPoiCategoryFromName(name: string): { category: PoiCategory; bonus: number } {
+export function inferPoiCategoryFromName(name: string): { category: PoiCategory; bonus: number } {
   if (/(塔|寺|庙|宫|殿|楼|阁|坛|陵|景区|风景区|遗址|纪念馆|故居|古镇|长城|外滩|断桥|飞来峰|西湖|故宫|天安门)/.test(name)) {
     return { category: "scenic", bonus: 40 };
   }
@@ -87,109 +104,83 @@ function inferPoiCategoryFromName(name: string): { category: PoiCategory; bonus:
   return { category: "scenic", bonus: 10 };
 }
 
-interface WikiGeoItem {
-  pageid?: number;
-  title?: string;
-  dist?: number;
+export function rankWikipediaCandidates(items: WikiGeoItem[]): PoiCandidate[] {
+  const results: PoiCandidate[] = [];
+  const seen = new Set<string>();
+
+  for (const item of items) {
+    // Remove disambiguation parens like "雷峰塔 (杭州)" -> "雷峰塔"
+    const rawTitle = (item.title ?? "").replace(/\s*[（(][^）)]*[）)]\s*$/g, "").trim();
+    if (!rawTitle || seen.has(rawTitle) || isNonLandmarkNoise(rawTitle)) {
+      continue;
+    }
+    seen.add(rawTitle);
+    const dist = Math.round(
+      typeof item.dist === "number" && Number.isFinite(item.dist) ? item.dist : 300
+    );
+    const cls = inferPoiCategoryFromName(rawTitle);
+    const proximityScore = Math.max(0, 60 - dist / 14);
+    const score = Math.round(100 + cls.bonus + proximityScore);
+    results.push({
+      name: rawTitle,
+      category: cls.category,
+      distanceMeters: dist,
+      score,
+    });
+  }
+
+  return results.sort((a, b) => b.score - a.score).slice(0, 5);
+}
+
+export function parseNominatimReverse(
+  data: NominatimReversePayload | null
+): { name: string; district: string; fullAddress: string } | null {
+  if (!data) return null;
+  const addr = data.address ?? {};
+  const landmark =
+    addr.tourism ||
+    addr.historic ||
+    addr.attraction ||
+    addr.leisure ||
+    addr.shop ||
+    data.name ||
+    "";
+  const district = addr.city_district || addr.suburb || addr.county || addr.city || "";
+  const rawStreetParts = [addr.city, district, addr.road, addr.house_number].filter(
+    (part): part is string => Boolean(part && part.trim())
+  );
+  const dedupedStreetParts = rawStreetParts.filter(
+    (part, idx) => idx === 0 || part !== rawStreetParts[idx - 1]
+  );
+  return {
+    name: landmark.trim(),
+    district: district.trim(),
+    fullAddress: dedupedStreetParts.join("") || (data.display_name ?? ""),
+  };
 }
 
 async function queryWikipediaGeosearch(lat: number, lng: number): Promise<PoiCandidate[]> {
-  // variant=zh-cn automatically converts Traditional titles (雷峰塔/靈隱寺/故宮) into clean Simplified Chinese!
+  // variant=zh-cn converts Traditional titles into Simplified Chinese
   const url =
     `https://zh.wikipedia.org/w/api.php?action=query&list=geosearch&gscoord=${lat}|${lng}&gsradius=900&gslimit=10&variant=zh-cn&format=json`;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 3200);
-  try {
-    const resp = await fetch(url, {
-      method: "GET",
-      headers: {
-        "User-Agent": "MemoraBot/0.3 (https://github.com/TimeEternal/memora-server)",
-        Accept: "application/json",
-      },
-      signal: controller.signal,
-    });
-    if (!resp.ok) {
-      return [];
-    }
-    const data = (await resp.json()) as {
-      query?: { geosearch?: WikiGeoItem[] };
-    };
-    const items = data.query?.geosearch ?? [];
-    const results: PoiCandidate[] = [];
-    const seen = new Set<string>();
-
-    for (const item of items) {
-      // Remove disambiguation parens like "雷峰塔 (杭州)" -> "雷峰塔"
-      const rawTitle = (item.title ?? "").replace(/\s*[（(][^）)]*[）)]\s*$/g, "").trim();
-      if (!rawTitle || seen.has(rawTitle) || isNonLandmarkNoise(rawTitle)) {
-        continue;
-      }
-      seen.add(rawTitle);
-      const dist = Math.round(typeof item.dist === "number" ? item.dist : 300);
-      const cls = inferPoiCategoryFromName(rawTitle);
-      // Closer iconic landmarks score highest
-      const proximityScore = Math.max(0, 60 - dist / 14);
-      const score = Math.round(100 + cls.bonus + proximityScore);
-      results.push({
-        name: rawTitle,
-        category: cls.category,
-        distanceMeters: dist,
-        score,
-      });
-    }
-
-    return results.sort((a, b) => b.score - a.score).slice(0, 5);
-  } catch {
-    return [];
-  } finally {
-    clearTimeout(timer);
-  }
+  const data = await fetchJsonWithTimeout<{ query?: { geosearch?: WikiGeoItem[] } }>(
+    url,
+    WIKI_GEO_TIMEOUT_MS
+  );
+  return rankWikipediaCandidates(data?.query?.geosearch ?? []);
 }
 
 async function queryNominatimReverse(
   lat: number,
   lng: number
 ): Promise<{ name: string; district: string; fullAddress: string } | null> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 2800);
-  try {
-    const url = `https://nominatim.openstreetmap.org/reverse?lat=${lat}&lon=${lng}&format=jsonv2&zoom=17&accept-language=zh-CN`;
-    const resp = await fetch(url, {
-      method: "GET",
-      headers: {
-        "User-Agent": "MemoraBot/0.3 (https://github.com/TimeEternal/memora-server)",
-      },
-      signal: controller.signal,
-    });
-    if (!resp.ok) {
-      return null;
-    }
-    const data = (await resp.json()) as {
-      name?: string;
-      display_name?: string;
-      address?: Record<string, string>;
-    };
-    const addr = data.address ?? {};
-    const landmark =
-      addr.tourism ||
-      addr.historic ||
-      addr.attraction ||
-      addr.leisure ||
-      addr.shop ||
-      data.name ||
-      "";
-    const district = addr.city_district || addr.suburb || addr.county || addr.city || "";
-    const streetParts = [addr.city, district, addr.road, addr.house_number].filter(Boolean);
-    return {
-      name: landmark.trim(),
-      district: district.trim(),
-      fullAddress: streetParts.join("") || (data.display_name ?? ""),
-    };
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timer);
-  }
+  const url = `https://nominatim.openstreetmap.org/reverse?lat=${lat}&lon=${lng}&format=jsonv2&zoom=17&accept-language=zh-CN`;
+  const data = await fetchJsonWithTimeout<NominatimReversePayload>(
+    url,
+    NOMINATIM_TIMEOUT_MS,
+    { "User-Agent": MEMORA_BOT_UA }
+  );
+  return parseNominatimReverse(data);
 }
 
 export async function resolveScenicPoi(input: {
@@ -221,7 +212,7 @@ export async function resolveScenicPoi(input: {
     };
   }
 
-  // Run fast zh.wikipedia geosearch AND Nominatim reverse IN PARALLEL (~300ms total!)
+  // Run zh.wikipedia geosearch and Nominatim reverse in parallel
   const [wikiCandidates, nomResult] = await Promise.all([
     queryWikipediaGeosearch(latitude, longitude),
     queryNominatimReverse(latitude, longitude),
