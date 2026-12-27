@@ -37,10 +37,14 @@ jobs:
       - name: TypeScript build check
         run: npm run build
 
+      - name: Run unit tests
+        run: npm test
+
       - name: Validate cliff.toml syntax
         run: python3 -c "import tomllib; tomllib.load(open('cliff.toml', 'rb')); print('cliff.toml OK')"
 
   package-lambda:
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     needs: verify
     runs-on: ubuntu-latest
     steps:
@@ -70,7 +74,7 @@ jobs:
           if-no-files-found: error
 
   publish-release:
-    if: github.event_name != 'pull_request'
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     needs: [package-lambda]
     runs-on: ubuntu-latest
     steps:
@@ -167,7 +171,7 @@ jobs:
           make_latest: true
 
   deploy-lambda:
-    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     needs: [package-lambda]
     runs-on: ubuntu-latest
     steps:

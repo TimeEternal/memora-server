@@ -3,36 +3,43 @@ import type {
   AssetRecord,
   ContextRecommendationItem,
   DevicePushTokenRecord,
-  ExtractedFields,
   IdentityProvider,
-  LocationContext,
-  MemoryLifecycle,
   MemoryLinkRecord,
   MemoryRecord,
-  MemoryRelationType,
   SpaceMemberRecord,
   SpaceRecord,
   SpaceRole,
+  SpaceType,
   UserIdentityRecord,
   UserRecord,
 } from "../types/domain.js";
-
-function haversineMeters(lat1: number, lon1: number, lat2: number, lon2: number): number {
-  const R = 6371000;
-  const toRad = (deg: number) => (deg * Math.PI) / 180;
-  const dLat = toRad(lat2 - lat1);
-  const dLon = toRad(lon2 - lon1);
-  const a =
-    Math.sin(dLat / 2) ** 2 +
-    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
-  return Math.round(2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)));
-}
+import { AppError } from "../utils/errors.js";
+import type {
+  ContextRecommendationInput,
+  CreateMemoryLinkInput,
+  MemoraStore,
+  RegisterAssetInput,
+  RegisterDevicePushTokenInput,
+  SyncSpaceResult,
+  UpsertMemoryInput,
+} from "./store.interface.js";
+import {
+  buildMergedMemoryRecord,
+  DEFAULT_PERSONAL_SPACE_NAME,
+  DEFAULT_UNNAMED_SPACE_NAME,
+  DEFAULT_USER_NICKNAME,
+  INVITE_CODE_TTL_MS,
+  normalizePushTokenInput,
+  rankContextRecommendations,
+  SHARED_SPACE_MAX_MEMBERS,
+  validateAssetRegistrationInput,
+} from "./store.utils.js";
 
 /**
  * In-memory prototype store mirroring sql/001_init.sql.
  * Swap this implementation for Aurora DSQL / PostgreSQL (`pg`) when deploying to AWS.
  */
-export class PrototypeStore {
+export class PrototypeStore implements MemoraStore {
   private users = new Map<string, UserRecord>();
   private identities = new Map<string, UserIdentityRecord>(); // key: `${provider}:${identifier}`
   private spaces = new Map<string, SpaceRecord>();
@@ -58,7 +65,9 @@ export class PrototypeStore {
     if (existingIdentity) {
       const user = this.users.get(existingIdentity.userId);
       if (user && user.status === "active") {
-        const defaultSpace = this.getUserSpaces(user.userId)[0] ?? this.createSpace(user.userId, "我的拾忆", "personal");
+        const defaultSpace =
+          this.getUserSpaces(user.userId)[0] ??
+          this.createSpace(user.userId, DEFAULT_PERSONAL_SPACE_NAME, "personal");
         return { user, isNewUser: false, defaultSpace };
       }
     }
@@ -67,7 +76,7 @@ export class PrototypeStore {
     const userId = crypto.randomUUID();
     const user: UserRecord = {
       userId,
-      nickname: defaultNickname || "拾忆用户",
+      nickname: defaultNickname || DEFAULT_USER_NICKNAME,
       status: "active",
       createdAt: now,
       updatedAt: now,
@@ -82,7 +91,7 @@ export class PrototypeStore {
       verifiedAt: now,
     });
 
-    const defaultSpace = this.createSpace(userId, "我的拾忆", "personal");
+    const defaultSpace = this.createSpace(userId, DEFAULT_PERSONAL_SPACE_NAME, "personal");
     return { user, isNewUser: true, defaultSpace };
   }
 
@@ -90,7 +99,7 @@ export class PrototypeStore {
     const key = `${provider}:${identifier}`;
     const existing = this.identities.get(key);
     if (existing && existing.userId !== userId) {
-      throw new Error("IDENTITY_ALREADY_BOUND_TO_ANOTHER_USER");
+      throw new AppError(400, "IDENTITY_ALREADY_BOUND_TO_ANOTHER_USER");
     }
     this.identities.set(key, {
       identityId: existing?.identityId ?? crypto.randomUUID(),
@@ -101,11 +110,7 @@ export class PrototypeStore {
     });
   }
 
-  createSpace(
-    ownerId: string,
-    name: string,
-    spaceType: "personal" | "shared"
-  ): SpaceRecord {
+  createSpace(ownerId: string, name: string, spaceType: SpaceType): SpaceRecord {
     const now = new Date().toISOString();
     const spaceId = crypto.randomUUID();
     const inviteCode =
@@ -115,12 +120,12 @@ export class PrototypeStore {
     const space: SpaceRecord = {
       spaceId,
       ownerId,
-      name: name.trim() || "未命名空间",
+      name: name.trim() || DEFAULT_UNNAMED_SPACE_NAME,
       spaceType,
       inviteCode,
       inviteExpiresAt:
         spaceType === "shared"
-          ? new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString()
+          ? new Date(Date.now() + INVITE_CODE_TTL_MS).toISOString()
           : undefined,
       syncVersion: this.nextVersion(),
       isDeleted: false,
@@ -144,20 +149,26 @@ export class PrototypeStore {
     inviteCode: string
   ): { space: SpaceRecord; member: SpaceMemberRecord } {
     const normalized = inviteCode.trim().toUpperCase();
+    if (!normalized) {
+      throw new AppError(404, "INVITE_CODE_NOT_FOUND");
+    }
+
     const space = Array.from(this.spaces.values()).find(
       (s) => !s.isDeleted && s.spaceType === "shared" && s.inviteCode === normalized
     );
-    if (!space) throw new Error("INVITE_CODE_NOT_FOUND");
+    if (!space) {
+      throw new AppError(404, "INVITE_CODE_NOT_FOUND");
+    }
     if (space.inviteExpiresAt && Date.now() > Date.parse(space.inviteExpiresAt)) {
-      throw new Error("INVITE_CODE_EXPIRED");
+      throw new AppError(400, "INVITE_CODE_EXPIRED");
     }
 
     const activeMembers = Array.from(this.members.values()).filter(
       (m) => m.spaceId === space.spaceId && m.status === "active"
     );
     const existing = this.members.get(`${space.spaceId}:${userId}`);
-    if (!existing && activeMembers.length >= 20) {
-      throw new Error("SHARED_SPACE_MEMBER_LIMIT_REACHED");
+    if ((!existing || existing.status !== "active") && activeMembers.length >= SHARED_SPACE_MAX_MEMBERS) {
+      throw new AppError(400, "SHARED_SPACE_MEMBER_LIMIT_REACHED");
     }
 
     const now = new Date().toISOString();
@@ -197,72 +208,33 @@ export class PrototypeStore {
   assertSpaceRole(spaceId: string, userId: string, allowedRoles: SpaceRole[]): SpaceMemberRecord {
     const member = this.members.get(`${spaceId}:${userId}`);
     if (!member || member.status !== "active" || !allowedRoles.includes(member.role)) {
-      throw new Error("FORBIDDEN_SPACE_ACCESS");
+      throw new AppError(403, "FORBIDDEN_SPACE_ACCESS");
     }
     return member;
   }
 
-  upsertMemory(
-    userId: string,
-    input: {
-      memoryId?: string;
-      spaceId: string;
-      threadId?: string | null;
-      lifecycle?: MemoryLifecycle;
-      expireArchiveAt?: string | null;
-      title?: string;
-      userNote?: string;
-      attachedUrl?: string | null;
-      location?: LocationContext | null;
-      aiFields?: ExtractedFields | null;
-      userFields?: Partial<ExtractedFields> | null;
-    }
-  ): MemoryRecord {
+  upsertMemory(userId: string, input: UpsertMemoryInput): MemoryRecord {
     this.assertSpaceRole(input.spaceId, userId, ["owner", "editor"]);
     const now = new Date().toISOString();
     const id = input.memoryId || crypto.randomUUID();
     const existing = this.memories.get(id);
 
-    // Tombstone guard: late updates/AI callbacks cannot resurrect a deleted memory
-    if (existing && existing.lifecycle === "deleted" && input.lifecycle !== "deleted") {
-      throw new Error("MEMORY_ALREADY_DELETED");
-    }
-
-    const record: MemoryRecord = {
-      memoryId: id,
-      spaceId: input.spaceId,
-      threadId: input.threadId !== undefined ? input.threadId : existing?.threadId ?? null,
-      creatorId: existing?.creatorId ?? userId,
-      lifecycle: input.lifecycle ?? existing?.lifecycle ?? "active",
-      expireArchiveAt:
-        input.expireArchiveAt !== undefined
-          ? input.expireArchiveAt
-          : existing?.expireArchiveAt ?? null,
-      title: input.title !== undefined ? input.title : existing?.title ?? "",
-      userNote: input.userNote !== undefined ? input.userNote : existing?.userNote ?? "",
-      attachedUrl:
-        input.attachedUrl !== undefined ? input.attachedUrl : existing?.attachedUrl ?? null,
-      location: input.location !== undefined ? input.location : existing?.location ?? null,
-      aiFields: input.aiFields !== undefined ? input.aiFields : existing?.aiFields ?? null,
-      // User overrides are merged and never wiped by AI fields
-      userFields:
-        input.userFields !== undefined
-          ? { ...(existing?.userFields ?? {}), ...(input.userFields ?? {}) }
-          : existing?.userFields ?? null,
+    const record = buildMergedMemoryRecord({
+      id,
+      userId,
+      input,
+      existing,
       syncVersion: this.nextVersion(),
-      createdAt: existing?.createdAt ?? now,
-      updatedAt: now,
-    };
+      now,
+    });
 
     this.memories.set(id, record);
     return record;
   }
 
-  registerAsset(
-    userId: string,
-    input: Omit<AssetRecord, "assetId" | "auditStatus" | "createdAt"> & { assetId?: string }
-  ): AssetRecord {
+  registerAsset(userId: string, input: RegisterAssetInput): AssetRecord {
     this.assertSpaceRole(input.spaceId, userId, ["owner", "editor"]);
+    validateAssetRegistrationInput(input);
     const record: AssetRecord = {
       ...input,
       assetId: input.assetId || crypto.randomUUID(),
@@ -273,32 +245,28 @@ export class PrototypeStore {
     return record;
   }
 
-  createMemoryLink(
-    userId: string,
-    input: {
-      spaceId: string;
-      fromMemoryId: string;
-      toMemoryId: string;
-      relationType: MemoryRelationType;
-      source?: "user" | "ai_suggested";
-      confirmed?: boolean;
-    }
-  ): MemoryLinkRecord {
+  createMemoryLink(userId: string, input: CreateMemoryLinkInput): MemoryLinkRecord {
     this.assertSpaceRole(input.spaceId, userId, ["owner", "editor"]);
+    if (!input.fromMemoryId || !input.toMemoryId || input.fromMemoryId === input.toMemoryId) {
+      throw new AppError(400, "INVALID_MEMORY_LINK");
+    }
+
     const fromMem = this.memories.get(input.fromMemoryId);
     const toMem = this.memories.get(input.toMemoryId);
     if (!fromMem || !toMem || fromMem.spaceId !== input.spaceId || toMem.spaceId !== input.spaceId) {
-      throw new Error("LINK_TARGET_NOT_FOUND_IN_SPACE");
+      throw new AppError(404, "LINK_TARGET_NOT_FOUND_IN_SPACE");
     }
 
-    // Group both memories into a shared threadId for content-level organization
+    // Group both memories into a shared threadId for content-level organization.
     const threadId = toMem.threadId || fromMem.threadId || crypto.randomUUID();
+    const now = new Date().toISOString();
     fromMem.threadId = threadId;
     toMem.threadId = threadId;
     fromMem.syncVersion = this.nextVersion();
     toMem.syncVersion = this.nextVersion();
+    fromMem.updatedAt = now;
+    toMem.updatedAt = now;
 
-    const now = new Date().toISOString();
     const link: MemoryLinkRecord = {
       linkId: crypto.randomUUID(),
       spaceId: input.spaceId,
@@ -316,17 +284,7 @@ export class PrototypeStore {
     return link;
   }
 
-  syncSpaceChanges(
-    userId: string,
-    spaceId: string,
-    sinceCursor: number
-  ): {
-    nextCursor: number;
-    memories: MemoryRecord[];
-    assets: AssetRecord[];
-    links: MemoryLinkRecord[];
-    members: SpaceMemberRecord[];
-  } {
+  syncSpaceChanges(userId: string, spaceId: string, sinceCursor: number): SyncSpaceResult {
     this.assertSpaceRole(spaceId, userId, ["owner", "editor", "viewer"]);
     const memories = Array.from(this.memories.values()).filter(
       (m) => m.spaceId === spaceId && m.syncVersion > sinceCursor
@@ -351,22 +309,15 @@ export class PrototypeStore {
 
   registerDevicePushToken(
     userId: string,
-    input: {
-      deviceId: string;
-      pushToken: string;
-      proactivePushEnabled?: boolean;
-      dailyPushCap?: number;
-    }
+    input: RegisterDevicePushTokenInput
   ): DevicePushTokenRecord {
-    if (!input.deviceId || !input.pushToken) {
-      throw new Error("INVALID_PUSH_TOKEN_PAYLOAD");
-    }
+    const normalized = normalizePushTokenInput(input);
     const record: DevicePushTokenRecord = {
-      deviceId: input.deviceId.trim(),
+      deviceId: normalized.deviceId,
       userId,
-      pushToken: input.pushToken.trim(),
-      proactivePushEnabled: input.proactivePushEnabled !== false,
-      dailyPushCap: Math.min(Math.max(Number(input.dailyPushCap ?? 3), 0), 5),
+      pushToken: normalized.pushToken,
+      proactivePushEnabled: normalized.proactivePushEnabled,
+      dailyPushCap: normalized.dailyPushCap,
       updatedAt: new Date().toISOString(),
     };
     this.pushTokens.set(record.deviceId, record);
@@ -375,86 +326,16 @@ export class PrototypeStore {
 
   computeContextRecommendations(
     userId: string,
-    input: {
-      businessDistrict?: string;
-      latitude?: number;
-      longitude?: number;
-      limit?: number;
-    }
+    input: ContextRecommendationInput
   ): ContextRecommendationItem[] {
     const allowedSpaceIds = new Set(this.getUserSpaces(userId).map((s) => s.spaceId));
-    const results: ContextRecommendationItem[] = [];
-    const maxItems = Math.min(Math.max(Number(input.limit ?? 3), 1), 10);
-
+    const userMemories: MemoryRecord[] = [];
     for (const mem of this.memories.values()) {
-      if (!allowedSpaceIds.has(mem.spaceId)) continue;
-      if (mem.lifecycle !== "active" && mem.lifecycle !== "temp") continue;
-
-      const loc = mem.location;
-      if (loc && loc.geofenceEnabled) {
-        let distanceMeters: number | undefined;
-        let matched = false;
-
-        if (
-          typeof input.latitude === "number" &&
-          typeof input.longitude === "number" &&
-          typeof loc.latitude === "number" &&
-          typeof loc.longitude === "number"
-        ) {
-          distanceMeters = haversineMeters(
-            input.latitude,
-            input.longitude,
-            loc.latitude,
-            loc.longitude
-          );
-          if (distanceMeters <= (loc.geofenceRadiusMeters ?? 500)) {
-            matched = true;
-          }
-        } else if (
-          input.businessDistrict &&
-          loc.businessDistrict &&
-          loc.businessDistrict.includes(input.businessDistrict)
-        ) {
-          matched = true;
-        }
-
-        if (matched) {
-          results.push({
-            memoryId: mem.memoryId,
-            spaceId: mem.spaceId,
-            title: mem.title,
-            userNote: mem.userNote,
-            triggerType: "geofence",
-            distanceMeters,
-            pushTitle: `到达${loc.businessDistrict || loc.locationName || "附近"}`,
-            pushBody: `想起你存过的《${mem.title}》，点此查看原图`,
-          });
-          continue;
-        }
-      }
-
-      if (mem.aiFields?.bookingDeadline || mem.aiFields?.expiryDate) {
-        results.push({
-          memoryId: mem.memoryId,
-          spaceId: mem.spaceId,
-          title: mem.title,
-          userNote: mem.userNote,
-          triggerType: "deadline",
-          pushTitle: "行动时机提醒",
-          pushBody: `《${mem.title}》有期限/预约要求，点此核对原图`,
-        });
+      if (allowedSpaceIds.has(mem.spaceId)) {
+        userMemories.push(mem);
       }
     }
-
-    // Prioritize geofence matches first, then deadlines
-    results.sort((a, b) => {
-      if (a.triggerType !== b.triggerType) {
-        return a.triggerType === "geofence" ? -1 : 1;
-      }
-      return (a.distanceMeters ?? 999999) - (b.distanceMeters ?? 999999);
-    });
-
-    return results.slice(0, maxItems);
+    return rankContextRecommendations(userMemories, input);
   }
 
   deleteAccount(userId: string): { deletedObjectKeys: string[] } {
@@ -485,6 +366,12 @@ export class PrototypeStore {
             this.assets.delete(asset.assetId);
           }
         }
+      }
+    }
+
+    for (const [deviceId, token] of this.pushTokens.entries()) {
+      if (token.userId === userId) {
+        this.pushTokens.delete(deviceId);
       }
     }
 
