@@ -44,6 +44,7 @@ jobs:
         run: python3 -c "import tomllib; tomllib.load(open('cliff.toml', 'rb')); print('cliff.toml OK')"
 
   package-lambda:
+    if: github.event_name != 'pull_request'
     needs: verify
     runs-on: ubuntu-latest
     steps:
