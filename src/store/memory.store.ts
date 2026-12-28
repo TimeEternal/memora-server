@@ -15,8 +15,11 @@ import type {
 } from "../types/domain.js";
 import { AppError } from "../utils/errors.js";
 import type {
+  AccessibleMemoriesResult,
+  AccessibleMemoryDetailResult,
   ContextRecommendationInput,
   CreateMemoryLinkInput,
+  ListAccessibleMemoriesOptions,
   MemoraStore,
   RegisterAssetInput,
   RegisterDevicePushTokenInput,
@@ -336,6 +339,73 @@ export class PrototypeStore implements MemoraStore {
       }
     }
     return rankContextRecommendations(userMemories, input);
+  }
+
+  listAccessibleMemories(
+    userId: string,
+    options: ListAccessibleMemoriesOptions = {}
+  ): AccessibleMemoriesResult {
+    const userSpaces = this.getUserSpaces(userId);
+    const spacesById = new Map<string, SpaceRecord>();
+    for (const sp of userSpaces) {
+      spacesById.set(sp.spaceId, sp);
+    }
+
+    if (options.spaceId) {
+      this.assertSpaceRole(options.spaceId, userId, ["owner", "editor", "viewer"]);
+    }
+
+    const limit = Math.max(1, Math.min(500, options.limit ?? 300));
+    const memories: MemoryRecord[] = [];
+    for (const mem of this.memories.values()) {
+      if (mem.lifecycle === "deleted") continue;
+      if (mem.lifecycle === "archived" && !options.includeArchived) continue;
+      if (!spacesById.has(mem.spaceId)) continue;
+      if (options.spaceId && mem.spaceId !== options.spaceId) continue;
+      memories.push(mem);
+    }
+    memories.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+    const sliced = memories.slice(0, limit);
+
+    const allowedMemoryIds = new Set(sliced.map((m) => m.memoryId));
+    const ocrByMemoryId = new Map<string, string>();
+    for (const asset of this.assets.values()) {
+      if (!allowedMemoryIds.has(asset.memoryId) || !asset.ocrText) continue;
+      const existing = ocrByMemoryId.get(asset.memoryId);
+      ocrByMemoryId.set(
+        asset.memoryId,
+        existing ? `${existing}\n${asset.ocrText}` : asset.ocrText
+      );
+    }
+
+    return { memories: sliced, spacesById, ocrByMemoryId };
+  }
+
+  getAccessibleMemoryDetail(
+    userId: string,
+    memoryId: string
+  ): AccessibleMemoryDetailResult | null {
+    const mem = this.memories.get(memoryId);
+    if (!mem || mem.lifecycle === "deleted") return null;
+
+    const space = this.spaces.get(mem.spaceId);
+    if (!space || space.isDeleted) return null;
+
+    const member = this.members.get(`${mem.spaceId}:${userId}`);
+    if (!member || member.status !== "active") {
+      return null;
+    }
+
+    const assets = Array.from(this.assets.values()).filter(
+      (a) => a.spaceId === mem.spaceId && a.memoryId === mem.memoryId
+    );
+    const links = Array.from(this.links.values()).filter(
+      (l) =>
+        !l.isDeleted &&
+        l.spaceId === mem.spaceId &&
+        (l.fromMemoryId === mem.memoryId || l.toMemoryId === mem.memoryId)
+    );
+    return { memory: mem, space, assets, links };
   }
 
   deleteAccount(userId: string): { deletedObjectKeys: string[] } {

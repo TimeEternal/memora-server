@@ -49,6 +49,9 @@ export interface ExtractedFields {
   expiryDate?: string | null;       // ISO date or partial e.g. "12-31"
   expiryYearConfirmed?: boolean;
   bookingDeadline?: string | null;  // Distinct from expiryDate
+  eventAt?: string | null;          // Concrete absolute ISO event time (never frozen "下周一")
+  remindAt?: string | null;         // Concrete absolute ISO reminder trigger time
+  expireArchiveAt?: string | null;  // Auto-archive timestamp once event passes
   actionConditions?: string[];      // e.g. ["提前一天预约", "周末不可用"]
   merchantOrPlace?: string | null;
   phoneNumber?: string | null;

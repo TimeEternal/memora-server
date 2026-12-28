@@ -11,7 +11,7 @@
 [![Companion Client](https://img.shields.io/badge/Client-memora--harmony-0A59F7?logo=harmonyos&logoColor=white)](https://github.com/TimeEternal/memora-harmony)
 
 **随手一拾，随时可忆。**  
-拾忆（Memora）的 TypeScript + AWS Serverless 后端独立仓库，为原生鸿蒙客户端 [`memora-harmony`](https://github.com/TimeEternal/memora-harmony) 提供多模态意图理解、EXIF 景点地标解析、双层组织同步、私有 S3 媒体代理与身份认证能力。
+拾忆（Memora）的 TypeScript + AWS Serverless 后端独立仓库，为原生鸿蒙客户端 [`memora-harmony`](https://github.com/TimeEternal/memora-harmony)（仅支持 **HarmonyOS 7.0+ / API 26**）提供多模态意图理解、EXIF 景点地标解析、双层组织同步、私有 S3 媒体代理与身份认证能力。
 
 ---
 
@@ -202,3 +202,24 @@ Fork 后在 **Settings → Secrets and variables → Actions** 中配置以下 S
 | `HUAWEI_CLIENT_SECRET` | 可选（华为登录） | 华为 AGC OAuth Client Secret |
 | `AWS_ROLE_TO_ASSUME` | 可选（自动部署） | GitHub OIDC 扮演的 AWS IAM Role ARN（推荐，免长期 AK/SK） |
 | `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | 可选（自动部署） | 若未使用 OIDC，可配置具备 Lambda 更新权限的 IAM 凭证 |
+
+---
+
+## 混合检索与只读 MCP 接口
+
+除了常规同步与 AI 接口外，`memora-server` 还提供面向记忆召回与个人 AI Agent 集成的只读能力：
+
+- **`GET /v1/memories/search?q=<query>&spaceId=<id>&includeArchived=<bool>&limit=<n>`**（需 Bearer JWT）：
+  - **抗 OCR 空格折叠**：自动忽略相邻汉字之间被 OCR 误插入的空白，并返回可 1:1 映射回原文坐标的高亮区间 `highlights` 与居中摘要 `excerpt`；
+  - **行内与自然语言筛选**：支持 `券:`/`探店:`/`停车:`/`取件:`/`通知:`/`订单:`、`in:<空间名>`、`today`/`yesterday`/`7d`/`30d`/`上周`/`上个月`/`去年`、`archived:` 以及冲突条件短路检测；
+  - **拼音与分层排序**：内置轻量独立实现的拼音全拼 / 首字母 / 前缀 / 多音字匹配，按「标题与备注 > 位置与标签凭证 > OCR 正文 > 拼音」分层排序，已归档记忆自动沉底降权，同层内结合 Frecency 时间衰减频次排序；
+  - **向量预筛组件**：提供 `Int8VectorIndex`（`src/services/search/vector-cache.ts`）支持 `int8` 量化内存预筛 + `float32` 精确 cosine 复算与图文混合向量加权。
+- **`POST /v1/mcp`**（需 Bearer JWT，JSON-RPC 2.0，严格只读）：
+  - 暴露 4 个只读工具：`search_memories`、`get_memory_detail`、`list_upcoming_deadlines`、`list_spaces`；
+  - 严格按 `space_members` 鉴权隔离，排除已删除与 `local_only` 私密记录，支持 `2024-11-05` / `2025-03-26` / `2025-06-18` 协议版本协商。
+
+---
+
+## 设计致谢
+
+本仓库保持 **MIT License** 开源，所有检索、向量预筛与 MCP 代码均为 100% 独立编写的 TypeScript 实现。其中「抗 OCR 空格文本折叠与偏移映射、行内筛选语法、拼音分层召回、Frecency 排序、`int8` 量化预筛以及只读 MCP 工具形态」等架构设计灵感参考了 [Ciao1019/kestray](https://github.com/Ciao1019/kestray)，特此致谢。

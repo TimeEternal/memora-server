@@ -2,6 +2,7 @@ import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import { DEFAULT_DEV_JWT_SECRET, env } from "./config/env.js";
 import { handlePublicAiGeoRoutes } from "./routes/ai-geo.routes.js";
 import { handleAuthRoutes } from "./routes/auth.routes.js";
+import { handleMcpRoutes } from "./routes/mcp.routes.js";
 import type { HttpRequestContext, HttpResponsePayload, RouteDeps } from "./routes/types.js";
 import { handleWorkspaceRoutes } from "./routes/workspace.routes.js";
 import { verifyToken } from "./services/auth.service.js";
@@ -73,6 +74,9 @@ export async function routeRequest(
 
     // Protected routes below
     const userId = getBearerUserId(headers);
+
+    const mcpResponse = await handleMcpRoutes(ctx, userId, deps);
+    if (mcpResponse) return mcpResponse;
 
     const workspaceResponse = await handleWorkspaceRoutes(ctx, userId, deps);
     if (workspaceResponse) return workspaceResponse;

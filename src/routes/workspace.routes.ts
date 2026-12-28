@@ -1,6 +1,10 @@
 import crypto from "node:crypto";
 import { extractStructuredMemoryFree } from "../services/ai.openrouter.js";
 import {
+  parseMemoryQuery,
+  searchAccessibleMemories,
+} from "../services/search/memory-search.service.js";
+import {
   createPresignedReadUrl,
   createPresignedUploadUrl,
   deleteS3Objects,
@@ -95,7 +99,47 @@ export async function handleWorkspaceRoutes(
     return { status: 200, body: result };
   }
 
-  // 7. Memories upsert & Asset registration
+  // 7. Memories search, upsert & Asset registration
+  if (method === "GET" && path === "/v1/memories/search") {
+    const q = (query.get("q") ?? "").trim();
+    const spaceId = (query.get("spaceId") ?? "").trim() || undefined;
+    const includeArchivedParam = (query.get("includeArchived") ?? "").toLowerCase();
+    const parsedQuery = parseMemoryQuery(q);
+    const includeArchived =
+      includeArchivedParam === "true" ||
+      includeArchivedParam === "1" ||
+      parsedQuery.includeArchived;
+    const rawLimit = Number(query.get("limit") ?? 20);
+    const limit = Number.isFinite(rawLimit)
+      ? Math.max(1, Math.min(100, Math.floor(rawLimit)))
+      : 20;
+
+    const accessible = await activeStore.listAccessibleMemories(userId, {
+      spaceId,
+      includeArchived,
+      limit: 500,
+    });
+    const searchRes = searchAccessibleMemories({
+      memories: accessible.memories,
+      spacesById: accessible.spacesById,
+      ocrByMemoryId: accessible.ocrByMemoryId,
+      query: q,
+      spaceId,
+      includeArchived,
+      limit,
+    });
+    return {
+      status: 200,
+      body: {
+        query: q,
+        parsedFilters: searchRes.parsedFilters,
+        conflict: searchRes.conflict,
+        total: searchRes.total,
+        hits: searchRes.hits,
+      },
+    };
+  }
+
   if (method === "POST" && path === "/v1/memories") {
     const memory = await activeStore.upsertMemory(userId, {
       memoryId: asOptionalTrimmedString(body.memoryId),

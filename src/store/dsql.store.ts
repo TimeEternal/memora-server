@@ -22,8 +22,11 @@ import type {
 } from "../types/domain.js";
 import { AppError } from "../utils/errors.js";
 import type {
+  AccessibleMemoriesResult,
+  AccessibleMemoryDetailResult,
   ContextRecommendationInput,
   CreateMemoryLinkInput,
+  ListAccessibleMemoriesOptions,
   MemoraStore,
   RegisterAssetInput,
   RegisterDevicePushTokenInput,
@@ -685,6 +688,143 @@ export class DsqlStore implements MemoraStore {
       );
       const memories = res.rows.map((row) => this.mapMemory(row as Record<string, unknown>));
       return rankContextRecommendations(memories, input);
+    });
+  }
+
+  async listAccessibleMemories(
+    userId: string,
+    options: ListAccessibleMemoriesOptions = {}
+  ): Promise<AccessibleMemoriesResult> {
+    if (options.spaceId) {
+      await this.assertSpaceRole(options.spaceId, userId, ["owner", "editor", "viewer"]);
+    }
+    const limit = Math.max(1, Math.min(500, options.limit ?? 300));
+    const lifecycles = options.includeArchived ? ["active", "temp", "archived"] : ["active", "temp"];
+
+    return this.withClient(async (db) => {
+      const spacesRes = await db.query(
+        `SELECT s.* FROM spaces s
+         JOIN space_members m ON m.space_id = s.space_id
+         WHERE m.user_id = $1 AND m.status = 'active' AND s.is_deleted = FALSE`,
+        [userId]
+      );
+      const spacesById = new Map<string, SpaceRecord>();
+      for (const row of spacesRes.rows) {
+        const sp = this.mapSpace(row as Record<string, unknown>);
+        spacesById.set(sp.spaceId, sp);
+      }
+
+      const params: unknown[] = [userId, lifecycles, limit];
+      let spaceFilter = "";
+      if (options.spaceId) {
+        params.push(options.spaceId);
+        spaceFilter = ` AND mem.space_id = $${params.length}`;
+      }
+
+      const memRes = await db.query(
+        `SELECT mem.* FROM memories mem
+         JOIN space_members m ON m.space_id = mem.space_id
+         WHERE m.user_id = $1 AND m.status = 'active'
+           AND mem.privacy = 'cloud'
+           AND mem.lifecycle = ANY($2::text[])
+           ${spaceFilter}
+         ORDER BY mem.updated_at DESC LIMIT $3`,
+        params
+      );
+      const memories = memRes.rows.map((row) => this.mapMemory(row as Record<string, unknown>));
+
+      const ocrByMemoryId = new Map<string, string>();
+      if (memories.length > 0) {
+        const memIds = memories.map((m) => m.memoryId);
+        const assetRes = await db.query(
+          `SELECT memory_id, ocr_text FROM assets
+           WHERE memory_id = ANY($1::text[]) AND ocr_text <> ''`,
+          [memIds]
+        );
+        for (const row of assetRes.rows) {
+          const mid = String(row.memory_id);
+          const ocr = String(row.ocr_text ?? "");
+          if (!ocr) continue;
+          const prev = ocrByMemoryId.get(mid);
+          ocrByMemoryId.set(mid, prev ? `${prev}\n${ocr}` : ocr);
+        }
+      }
+
+      return { memories, spacesById, ocrByMemoryId };
+    });
+  }
+
+  async getAccessibleMemoryDetail(
+    userId: string,
+    memoryId: string
+  ): Promise<AccessibleMemoryDetailResult | null> {
+    return this.withClient(async (db) => {
+      const memRes = await db.query(
+        `SELECT mem.* FROM memories mem
+         JOIN space_members m ON m.space_id = mem.space_id
+         WHERE mem.memory_id = $1
+           AND m.user_id = $2 AND m.status = 'active'
+           AND mem.lifecycle <> 'deleted'
+           AND mem.privacy = 'cloud'
+         LIMIT 1`,
+        [memoryId, userId]
+      );
+      if (memRes.rows.length === 0) return null;
+      const memory = this.mapMemory(memRes.rows[0] as Record<string, unknown>);
+
+      const spaceRes = await db.query(
+        `SELECT * FROM spaces WHERE space_id = $1 AND is_deleted = FALSE LIMIT 1`,
+        [memory.spaceId]
+      );
+      if (spaceRes.rows.length === 0) return null;
+      const space = this.mapSpace(spaceRes.rows[0] as Record<string, unknown>);
+
+      const assetRes = await db.query(
+        `SELECT * FROM assets WHERE space_id = $1 AND memory_id = $2`,
+        [memory.spaceId, memory.memoryId]
+      );
+      const assets: AssetRecord[] = assetRes.rows.map((row) => {
+        const r = row as Record<string, unknown>;
+        return {
+          assetId: String(r.asset_id),
+          memoryId: String(r.memory_id),
+          spaceId: String(r.space_id),
+          sha256: String(r.sha256),
+          s3OriginalKey: String(r.s3_original_key),
+          s3ThumbKey: r.s3_thumb_key ? String(r.s3_thumb_key) : undefined,
+          mimeType: String(r.mime_type),
+          byteSize: Number(r.byte_size),
+          ocrText: String(r.ocr_text ?? ""),
+          auditStatus: (r.audit_status as "pending" | "pass" | "block") || "pass",
+          capturedAt: r.captured_at ? parseIsoTimestamp(r.captured_at) : undefined,
+          createdAt: parseIsoTimestamp(r.created_at),
+        };
+      });
+
+      const linkRes = await db.query(
+        `SELECT * FROM memory_links
+         WHERE space_id = $1 AND is_deleted = FALSE
+           AND (from_memory_id = $2 OR to_memory_id = $2)`,
+        [memory.spaceId, memory.memoryId]
+      );
+      const links: MemoryLinkRecord[] = linkRes.rows.map((row) => {
+        const r = row as Record<string, unknown>;
+        return {
+          linkId: String(r.link_id),
+          spaceId: String(r.space_id),
+          fromMemoryId: String(r.from_memory_id),
+          toMemoryId: String(r.to_memory_id),
+          relationType: r.relation_type as MemoryRelationType,
+          source: r.source === "ai_suggested" ? "ai_suggested" : "user",
+          confirmed: Boolean(r.confirmed),
+          isDeleted: Boolean(r.is_deleted),
+          syncVersion: Number(r.sync_version),
+          createdAt: parseIsoTimestamp(r.created_at),
+          updatedAt: parseIsoTimestamp(r.updated_at),
+        };
+      });
+
+      return { memory, space, assets, links };
     });
   }
 

@@ -1,3 +1,7 @@
+import {
+  isMemoryTemporalExpired,
+  resolveTemporalEvent,
+} from "../services/temporal-resolver.js";
 import type {
   ContextRecommendationItem,
   MemoryRecord,
@@ -83,22 +87,45 @@ export function buildMergedMemoryRecord(params: {
       ? { ...(existing?.userFields ?? {}), ...(input.userFields ?? {}) }
       : existing?.userFields ?? null;
 
+  const refMs = Date.parse(now);
+  const effectiveTitle = input.title !== undefined ? input.title : existing?.title ?? "";
+  const effectiveNote = input.userNote !== undefined ? input.userNote : existing?.userNote ?? "";
+  const rawAiFields = input.aiFields !== undefined ? input.aiFields : existing?.aiFields ?? null;
+  const resolvedTemporal = resolveTemporalEvent(
+    `${effectiveTitle} ${effectiveNote} ${rawAiFields?.bookingDeadline ?? ""} ${rawAiFields?.expiryDate ?? ""} ${rawAiFields?.suggestedRemindHint ?? ""}`,
+    Number.isNaN(refMs) ? Date.now() : refMs
+  );
+  const mergedAiFields =
+    rawAiFields || resolvedTemporal.eventAt
+      ? {
+          ...(rawAiFields ?? {}),
+          eventAt: rawAiFields?.eventAt ?? resolvedTemporal.eventAt ?? null,
+          remindAt: rawAiFields?.remindAt ?? resolvedTemporal.remindAt ?? null,
+          expireArchiveAt:
+            rawAiFields?.expireArchiveAt ?? resolvedTemporal.expireArchiveAt ?? null,
+        }
+      : null;
+  const resolvedExpireArchiveAt =
+    input.expireArchiveAt !== undefined
+      ? input.expireArchiveAt
+      : existing?.expireArchiveAt ??
+        mergedAiFields?.expireArchiveAt ??
+        resolvedTemporal.expireArchiveAt ??
+        null;
+
   return {
     memoryId: id,
     spaceId: input.spaceId,
     threadId: input.threadId !== undefined ? input.threadId : existing?.threadId ?? null,
     creatorId: existing?.creatorId ?? userId,
     lifecycle: input.lifecycle ?? existing?.lifecycle ?? "active",
-    expireArchiveAt:
-      input.expireArchiveAt !== undefined
-        ? input.expireArchiveAt
-        : existing?.expireArchiveAt ?? null,
-    title: input.title !== undefined ? input.title : existing?.title ?? "",
-    userNote: input.userNote !== undefined ? input.userNote : existing?.userNote ?? "",
+    expireArchiveAt: resolvedExpireArchiveAt,
+    title: effectiveTitle,
+    userNote: effectiveNote,
     attachedUrl:
       input.attachedUrl !== undefined ? input.attachedUrl : existing?.attachedUrl ?? null,
     location: input.location !== undefined ? input.location : existing?.location ?? null,
-    aiFields: input.aiFields !== undefined ? input.aiFields : existing?.aiFields ?? null,
+    aiFields: mergedAiFields,
     userFields: mergedUserFields,
     syncVersion,
     createdAt: existing?.createdAt ?? now,
@@ -152,8 +179,12 @@ export function rankContextRecommendations(
     typeof input.longitude === "number" &&
     Number.isFinite(input.longitude);
 
+  const nowMs = Date.now();
   for (const mem of memories) {
     if (mem.lifecycle !== "active" && mem.lifecycle !== "temp") {
+      continue;
+    }
+    if (isMemoryTemporalExpired(mem.expireArchiveAt, mem.aiFields?.eventAt, nowMs)) {
       continue;
     }
 

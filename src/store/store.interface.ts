@@ -67,6 +67,25 @@ export interface ContextRecommendationInput {
   limit?: number;
 }
 
+export interface ListAccessibleMemoriesOptions {
+  spaceId?: string;
+  includeArchived?: boolean;
+  limit?: number;
+}
+
+export interface AccessibleMemoriesResult {
+  memories: MemoryRecord[];
+  spacesById: Map<string, SpaceRecord>;
+  ocrByMemoryId: Map<string, string>;
+}
+
+export interface AccessibleMemoryDetailResult {
+  memory: MemoryRecord;
+  space: SpaceRecord;
+  assets: AssetRecord[];
+  links: MemoryLinkRecord[];
+}
+
 export interface MemoraStore {
   findOrCreateUserByIdentity(
     provider: IdentityProvider,
@@ -117,6 +136,16 @@ export interface MemoraStore {
     userId: string,
     input: ContextRecommendationInput
   ): MaybePromise<ContextRecommendationItem[]>;
+
+  listAccessibleMemories(
+    userId: string,
+    options?: ListAccessibleMemoriesOptions
+  ): MaybePromise<AccessibleMemoriesResult>;
+
+  getAccessibleMemoryDetail(
+    userId: string,
+    memoryId: string
+  ): MaybePromise<AccessibleMemoryDetailResult | null>;
 
   deleteAccount(userId: string): MaybePromise<{ deletedObjectKeys: string[] }>;
 }
