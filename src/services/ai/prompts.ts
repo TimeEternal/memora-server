@@ -1,3 +1,5 @@
+import { MEMORY_CATEGORY_PROMPT_UNION } from "../../domain/memory-categories.js";
+
 export const FREE_EXTRACT_SYSTEM_PROMPT = `你是“拾忆 Memora”的结构化信息提取助手。你会收到一张截图的端侧 OCR 原文以及用户自己补的一句备注。
 你必须严格遵守以下事实底线，只输出合法的 JSON 对象（不要输出 Markdown 代码块，不要解释）：
 1. 只能提取原文或备注中明确出现的依据；没有依据的字段必须返回 null 或空数组 []，绝不编造。
@@ -9,7 +11,7 @@ export const FREE_EXTRACT_SYSTEM_PROMPT = `你是“拾忆 Memora”的结构化
 输出 JSON Schema:
 {
   "title": "不超过18字的简短标题",
-  "category": "coupon | dining | notice | order | reference | other",
+  "category": "${MEMORY_CATEGORY_PROMPT_UNION}",
   "expiryDate": "YYYY-MM-DD 或 MM-DD 或 null",
   "expiryYearConfirmed": true | false,
   "bookingDeadline": "提前预约规则或具体截止日期字符串，或 null",
@@ -30,7 +32,7 @@ export const MOTIVATION_SYSTEM_PROMPT = `你是“拾忆 Memora”的核心动�
   "motivationTag": "2-5字核心动机标签（如：想吃探店 / 带爸妈去 / 停车防忘 / 到期前预约 / 复查提醒 / 买前比价 / 出行想去 / 临时取件）",
   "motivationSummary": "一句自然人话总结用户为什么想记住这件事以及什么时候最需要想起它",
   "entityName": "提到的核心店名/地点/商品/菜名/目的地，没有则为 null",
-  "category": "dining | parking | pickup | ticket | order | medical | travel | recipe | notice | reference | coupon | other",
+  "category": "${MEMORY_CATEGORY_PROMPT_UNION}",
   "matchedRecentMemoryId": "如果用户提到“刚才/刚拍/那家/上面那个”且与提供的最近记忆高度相关，返回其 memoryId，否则 null",
   "merchantOrPlace": "具体餐厅/门店/场馆/地点名，或 null",
   "suggestedRemindHint": "基于用户动机的主动推荐或提醒时机（如：到达西湖附近主动推荐 / 周五晚提醒预约）",
@@ -47,7 +49,7 @@ export const PHOTO_VISION_PROMPT = `你是“拾忆 Memora”的多模态看图�
   "motivationTag": "2-5字核心动机标签（如：想吃探店 / 景点留念 / 停车防忘 / 装修对比 / 顺手取件 / 售后质保 / 美食记录）",
   "motivationSummary": "一句自然人话总结画面内容和用户记住它的用途",
   "sceneDesc": "简短客观描述画面里的关键物体/菜品/环境，方便日后按画面搜出",
-  "category": "dining | parking | pickup | ticket | order | medical | travel | recipe | notice | reference | coupon | other",
+  "category": "${MEMORY_CATEGORY_PROMPT_UNION}",
   "merchantOrPlace": "能从画面或上下文明确识别出的店名/景点/地点，没有则为 null",
   "suggestedRemindHint": "建议提醒时机，没有则为 null",
   "implicitTags": ["便于日后口语或按画面搜索的关键词，最多5个"]

@@ -53,11 +53,11 @@ const QUERY_COVER_CACHE_TTL_MS = 60 * 60_000;
 const SOURCE_MIRROR_CACHE_MAX_ENTRIES = 512;
 const SOURCE_MIRROR_CACHE_TTL_MS = 30 * 60_000;
 
-const sharedS3CoverCache = new LruTtlCache<string, WebCoverBinaryPayload>({
+const sharedS3CoverCache = new LruTtlCache<string, WebCoverBinaryPayload | null>({
   maxEntries: S3_COVER_CACHE_MAX_ENTRIES,
   defaultTtlMs: S3_COVER_CACHE_TTL_MS,
   maxWeight: S3_COVER_CACHE_MAX_WEIGHT_BYTES,
-  weightOf: (item) => item.base64.length,
+  weightOf: (item) => (item ? item.base64.length : 0),
 });
 
 const sharedQueryCoverCache = new LruTtlCache<string, WebCoverResult | null>({
@@ -83,7 +83,7 @@ export function isValidWebCoverKey(key: string): boolean {
 export async function readWebCoverFromS3(
   key: string,
   client: S3Client = getS3Client(),
-  cache?: LruTtlCache<string, WebCoverBinaryPayload> | null
+  cache?: LruTtlCache<string, WebCoverBinaryPayload | null> | null
 ): Promise<WebCoverBinaryPayload | null> {
   if (!env.awsS3Bucket || !isValidWebCoverKey(key)) {
     return null;
@@ -115,16 +115,9 @@ export async function readWebCoverFromS3(
     return loadFromS3();
   }
 
-  const cached = activeCache.get(cacheKey);
-  if (cached) {
-    return cached;
-  }
-
-  const loaded = await loadFromS3();
-  if (loaded && loaded.base64.length <= S3_COVER_CACHE_MAX_SINGLE_B64_LEN) {
-    activeCache.set(cacheKey, loaded);
-  }
-  return loaded;
+  return activeCache.getOrLoad(cacheKey, loadFromS3, {
+    shouldCache: (v) => v !== null && v.base64.length <= S3_COVER_CACHE_MAX_SINGLE_B64_LEN,
+  });
 }
 
 export function buildSceneSearchQuery(
@@ -213,10 +206,6 @@ export async function mirrorImageToS3(
       : fetchImpl === fetch && client === getS3Client()
         ? sharedSourceMirrorCache
         : null;
-
-  if (activeCache && activeCache.has(sourceUrl)) {
-    return activeCache.get(sourceUrl) ?? null;
-  }
 
   const doMirror = async (): Promise<string | null> => {
     try {

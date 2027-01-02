@@ -93,7 +93,7 @@ export async function handleWorkspaceRoutes(
     const rolePromise = Promise.resolve(
       activeStore.assertSpaceRole(spaceId, userId, ["owner", "editor"])
     );
-    const presignPromise = presignUploadFn(uploadReq);
+    const presignPromise = Promise.resolve().then(() => presignUploadFn(uploadReq));
     presignPromise.catch(() => undefined);
     await rolePromise;
     const result = await presignPromise;
@@ -110,7 +110,7 @@ export async function handleWorkspaceRoutes(
     const rolePromise = Promise.resolve(
       activeStore.assertSpaceRole(spaceId, userId, ["owner", "editor", "viewer"])
     );
-    const presignPromise = presignReadFn(objectKey);
+    const presignPromise = Promise.resolve().then(() => presignReadFn(objectKey));
     presignPromise.catch(() => undefined);
     await rolePromise;
     const result = await presignPromise;

@@ -242,13 +242,21 @@ export class PrototypeStore implements MemoraStore {
   registerAsset(userId: string, input: RegisterAssetInput): AssetRecord {
     this.assertSpaceRole(input.spaceId, userId, ["owner", "editor"]);
     validateAssetRegistrationInput(input);
+    const now = new Date().toISOString();
     const record: AssetRecord = {
       ...input,
       assetId: input.assetId || crypto.randomUUID(),
       auditStatus: "pass", // Prototype default; wire content moderation worker before public launch
-      createdAt: new Date().toISOString(),
+      createdAt: now,
     };
     this.assets.set(record.assetId, record);
+
+    const parent = this.memories.get(input.memoryId);
+    if (parent && parent.spaceId === input.spaceId) {
+      parent.syncVersion = this.nextVersion();
+      parent.updatedAt = now;
+    }
+
     return record;
   }
 

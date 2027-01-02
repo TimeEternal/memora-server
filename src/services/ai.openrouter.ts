@@ -24,6 +24,9 @@ import {
   extractJsonObject,
   fallbackVoiceIntentHeuristic,
   fastExtractEntityForImage,
+  MAX_CARD_TITLE_LENGTH,
+  MAX_IMPLICIT_TAGS,
+  MAX_MOTIVATION_TAG_LENGTH,
   normalizeExtractedFields,
   normalizePhotoVisionResult,
   normalizeVoiceRouteResult,
@@ -148,10 +151,7 @@ const MAX_VOICE_ROUTE_MEMORIES = 20;
 const MAX_ENRICH_VOICE_CHARS = 500;
 const MAX_ENRICH_OCR_CHARS = 2_000;
 const MAX_RECENT_MEMORY_HINTS = 6;
-const MAX_CARD_TITLE_CHARS = 24;
 const MAX_FALLBACK_TITLE_CHARS = 18;
-const MAX_MOTIVATION_TAG_CHARS = 10;
-const MAX_IMPLICIT_TAGS = 5;
 
 let cachedOpenRouterClient: { apiKey: string; client: OpenRouter } | null = null;
 
@@ -474,7 +474,7 @@ export async function enrichMotivationFree(
 
   const titleVal = parsed ? asNullableNonEmptyString(parsed.title) : null;
   const title = titleVal
-    ? titleVal.slice(0, MAX_CARD_TITLE_CHARS)
+    ? titleVal.slice(0, MAX_CARD_TITLE_LENGTH)
     : preEntity.queryZh.length >= 2
       ? `${preEntity.queryZh} · 待打卡`
       : (voiceText || ocrText).slice(0, MAX_FALLBACK_TITLE_CHARS);
@@ -486,7 +486,7 @@ export async function enrichMotivationFree(
 
   const tagVal = parsed ? asNullableNonEmptyString(parsed.motivationTag) : null;
   const motivationTag = tagVal
-    ? tagVal.slice(0, MAX_MOTIVATION_TAG_CHARS)
+    ? tagVal.slice(0, MAX_MOTIVATION_TAG_LENGTH)
     : getCategoryDefaultMotivationTag(category);
 
   const motivationSummary =

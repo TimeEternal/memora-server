@@ -204,10 +204,11 @@ describe("PrototypeStore invariants and security", () => {
     // Subsequent sync at nextCursor returns empty delta
     const deltaSync = s.syncSpaceChanges(friend.user.userId, shared.spaceId, firstSync.nextCursor);
     assert.equal(deltaSync.memories.length, 0);
+    assert.equal(deltaSync.assets.length, 0);
     assert.equal(deltaSync.links.length, 0);
 
-    // Asset registration & account purge
-    s.registerAsset(owner.user.userId, {
+    // Late asset registration after initial sync bumps parent memory syncVersion so delta sync delivers the asset
+    const registeredAsset = s.registerAsset(owner.user.userId, {
       memoryId: m1.memoryId,
       spaceId: shared.spaceId,
       sha256: "abc123",
@@ -217,6 +218,25 @@ describe("PrototypeStore invariants and security", () => {
       byteSize: 1024,
       ocrText: "test",
     });
+
+    const postAssetSync = s.syncSpaceChanges(
+      friend.user.userId,
+      shared.spaceId,
+      firstSync.nextCursor
+    );
+    assert.ok(postAssetSync.nextCursor > firstSync.nextCursor);
+    assert.equal(postAssetSync.memories.length, 1);
+    assert.equal(postAssetSync.memories[0].memoryId, m1.memoryId);
+    assert.equal(postAssetSync.assets.length, 1);
+    assert.equal(postAssetSync.assets[0].assetId, registeredAsset.assetId);
+
+    const postAssetQuietSync = s.syncSpaceChanges(
+      friend.user.userId,
+      shared.spaceId,
+      postAssetSync.nextCursor
+    );
+    assert.equal(postAssetQuietSync.memories.length, 0);
+    assert.equal(postAssetQuietSync.assets.length, 0);
 
     const tokenRec = s.registerDevicePushToken(owner.user.userId, {
       deviceId: " dev-01 ",

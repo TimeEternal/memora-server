@@ -68,6 +68,27 @@ describe("LruTtlCache bounded warm-Lambda cache", () => {
     assert.equal(cache.get("p2"), "abcd");
     assert.equal(cache.get("p3"), "zzzzz");
     assert.equal(cache.stats().totalWeight, 9);
+
+    // Updating an existing key ("p2") with an over-weight value must evict the stale value instead of retaining it
+    assert.equal(cache.set("p2", "x".repeat(25)), false);
+    assert.equal(cache.get("p2"), undefined);
+    assert.equal(cache.stats().totalWeight, 5);
+
+    // Non-finite ttlMs (NaN) or non-finite weightOf values are rejected cleanly and remove stale entries
+    assert.equal(cache.set("p3", "valid", Number.NaN), false);
+    assert.equal(cache.get("p3"), undefined);
+    assert.equal(cache.stats().totalWeight, 0);
+
+    const nanWeightCache = new LruTtlCache<string, number>({
+      maxEntries: 5,
+      defaultTtlMs: 5_000,
+      maxWeight: 100,
+      weightOf: (n) => n,
+    });
+    assert.equal(nanWeightCache.set("k", 10), true);
+    assert.equal(nanWeightCache.set("k", Number.NaN), false);
+    assert.equal(nanWeightCache.get("k"), undefined);
+    assert.equal(nanWeightCache.stats().totalWeight, 0);
   });
 
   it("coalesces concurrent getOrLoad misses onto a single loader execution and cleans up errors", async () => {

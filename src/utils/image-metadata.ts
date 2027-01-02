@@ -377,6 +377,7 @@ export function parseImageMetadata(buf: Uint8Array): ParsedImageMetadata {
     out.mimeType = "image/jpeg";
     let offset = 2;
     let parsedExif = false;
+    let parsedSof = false;
 
     while (offset < buf.byteLength) {
       if (buf[offset] !== 0xff) break;
@@ -422,10 +423,11 @@ export function parseImageMetadata(buf: Uint8Array): ParsedImageMetadata {
         if (w > 0 && h > 0) {
           out.height = h;
           out.width = w;
+          parsedSof = true;
         }
       }
 
-      if (parsedExif && out.width !== undefined && out.height !== undefined) {
+      if (parsedExif && parsedSof) {
         break;
       }
       offset = nextOffset;

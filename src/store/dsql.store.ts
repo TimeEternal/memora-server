@@ -104,7 +104,12 @@ export class DsqlStore implements MemoraStore {
       }
       invalidateDsqlAuthToken(this.signer);
       client = await this.openClient(true);
-      await client.connect();
+      try {
+        await client.connect();
+      } catch (retryErr) {
+        await client.end().catch(() => undefined);
+        throw retryErr;
+      }
     }
 
     try {
@@ -442,7 +447,7 @@ export class DsqlStore implements MemoraStore {
 
   async registerAsset(userId: string, input: RegisterAssetInput): Promise<AssetRecord> {
     validateAssetRegistrationInput(input);
-    return this.withClient(async (db) => {
+    return this.withTransaction(async (db) => {
       await this.assertSpaceRoleWithClient(db, input.spaceId, userId, ["owner", "editor"]);
       const now = new Date().toISOString();
       const assetId = input.assetId || crypto.randomUUID();
@@ -466,6 +471,11 @@ export class DsqlStore implements MemoraStore {
           input.capturedAt ?? null,
           now,
         ]
+      );
+      await db.query(
+        `UPDATE memories SET sync_version = $3, updated_at = $4
+         WHERE space_id = $1 AND memory_id = $2`,
+        [input.spaceId, input.memoryId, this.nextSyncVersion(), now]
       );
       return { ...input, assetId, auditStatus: "pass", createdAt: now };
     });

@@ -7,12 +7,12 @@ import type { ExtractedFields, VoiceIntent } from "../../types/domain.js";
 import { AppError } from "../../utils/errors.js";
 import { isPlainObject } from "../../utils/validation.js";
 
-const MAX_EXTRACTED_TITLE_LENGTH = 40;
-const MAX_CARD_TITLE_LENGTH = 24;
-const MAX_MOTIVATION_TAG_LENGTH = 10;
-const MAX_VOICE_REASON_LENGTH = 30;
-const MAX_ENTITY_QUERY_LENGTH = 12;
-const MAX_IMPLICIT_TAGS = 5;
+export const MAX_EXTRACTED_TITLE_LENGTH = 40;
+export const MAX_CARD_TITLE_LENGTH = 24;
+export const MAX_MOTIVATION_TAG_LENGTH = 10;
+export const MAX_VOICE_REASON_LENGTH = 30;
+export const MAX_ENTITY_QUERY_LENGTH = 12;
+export const MAX_IMPLICIT_TAGS = 5;
 const DEFAULT_LLM_VOICE_CONFIDENCE = 0.85;
 const FALLBACK_HEURISTIC_CONFIDENCE = 0.65;
 

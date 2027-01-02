@@ -222,4 +222,58 @@ describe("zero-dependency EXIF and binary image metadata parser", () => {
     assert.equal(info.metadata.capturedAtLabel, "2026-12-28 17:45");
     assert.deepEqual(info.metadata.gps, { latitude: 30.2314, longitude: 120.1489 });
   });
+
+  it("prefers true JPEG SOF0 frame dimensions over stale EXIF 0xA002/0xA003 dimensions on resized thumbnails", () => {
+    // Build a JPEG whose APP1 EXIF SubIFD claims 4032x3024 while actual SOF0 frame is 120x90 (<200px icon)
+    const tiff = Buffer.alloc(64);
+    tiff.write("II", 0, "ascii");
+    tiff.writeUInt16LE(0x002a, 2);
+    tiff.writeUInt32LE(8, 4);
+    // IFD0 at 8: 1 entry -> ExifIFDPointer (0x8769) at offset 26
+    tiff.writeUInt16LE(1, 8);
+    tiff.writeUInt16LE(0x8769, 10);
+    tiff.writeUInt16LE(4, 12);
+    tiff.writeUInt32LE(1, 14);
+    tiff.writeUInt32LE(26, 18);
+    // ExifSubIFD at 26: 2 entries -> PixelXDimension=4032, PixelYDimension=3024
+    tiff.writeUInt16LE(2, 26);
+    tiff.writeUInt16LE(0xa002, 28);
+    tiff.writeUInt16LE(4, 30);
+    tiff.writeUInt32LE(1, 32);
+    tiff.writeUInt32LE(4032, 36);
+    tiff.writeUInt16LE(0xa003, 40);
+    tiff.writeUInt16LE(4, 42);
+    tiff.writeUInt32LE(1, 44);
+    tiff.writeUInt32LE(3024, 48);
+
+    const exifPrefix = Buffer.from("Exif\0\0", "ascii");
+    const app1Len = 2 + exifPrefix.length + tiff.length;
+    const app1 = Buffer.alloc(2 + app1Len);
+    app1[0] = 0xff;
+    app1[1] = 0xe1;
+    app1.writeUInt16BE(app1Len, 2);
+    exifPrefix.copy(app1, 4);
+    tiff.copy(app1, 10);
+
+    const sof0Small = Buffer.from([
+      0xff, 0xc0,
+      0x00, 0x11,
+      0x08,
+      0x00, 0x5a, // height = 90
+      0x00, 0x78, // width = 120
+      0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01,
+    ]);
+
+    const resizedJpeg = Buffer.concat([
+      Buffer.from([0xff, 0xd8]),
+      app1,
+      sof0Small,
+      Buffer.from([0xff, 0xd9]),
+    ]);
+
+    const meta = parseImageMetadata(resizedJpeg);
+    assert.equal(meta.mimeType, "image/jpeg");
+    assert.equal(meta.width, 120);
+    assert.equal(meta.height, 90);
+  });
 });

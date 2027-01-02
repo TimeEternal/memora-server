@@ -120,6 +120,12 @@ export const MEMORY_CATEGORY_SPECS: readonly MemoryCategorySpec[] = [
 const SPEC_BY_ID = new Map<MemoryCategory, MemoryCategorySpec>();
 const ALIAS_TO_CATEGORY = new Map<string, MemoryCategory>();
 
+export const MEMORY_CATEGORY_IDS: readonly MemoryCategory[] = MEMORY_CATEGORY_SPECS.map(
+  (spec) => spec.id
+);
+
+export const MEMORY_CATEGORY_PROMPT_UNION: string = MEMORY_CATEGORY_IDS.join(" | ");
+
 // Fast-inference priority preserves dining > travel > parking > reference > others
 const INFERENCE_ORDER: readonly MemoryCategory[] = [
   "dining",

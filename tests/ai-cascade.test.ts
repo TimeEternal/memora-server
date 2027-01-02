@@ -13,9 +13,15 @@ import {
 import {
   isMemoryCategory,
   matchesMemoryCategory,
+  MEMORY_CATEGORY_IDS,
   normalizeMemoryCategory,
   resolveCategoryAlias,
 } from "../src/domain/memory-categories.js";
+import {
+  FREE_EXTRACT_SYSTEM_PROMPT,
+  MOTIVATION_SYSTEM_PROMPT,
+  PHOTO_VISION_PROMPT,
+} from "../src/services/ai/prompts.js";
 import {
   extractJsonObject,
   extractMessageTextContent,
@@ -246,12 +252,24 @@ describe("multimodal cascade failover execution", () => {
     assert.equal(customCascade.length, 1);
     assert.equal(customCascade[0].label, "local-vllm:Qwen4-VL");
 
-    // Verify lifestyle categories are preserved instead of coerced to "other"
-    for (const cat of ["parking", "pickup", "travel", "medical", "ticket", "recipe"] as const) {
+    // Verify all 12 registered categories appear in every LLM generation prompt and parser
+    for (const cat of MEMORY_CATEGORY_IDS) {
       assert.equal(isMemoryCategory(cat), true);
       assert.equal(normalizeMemoryCategory(cat), cat);
       const fields = normalizeExtractedFields({ category: cat, title: "测试" }, "test-model");
       assert.equal(fields.category, cat);
+      assert.ok(
+        FREE_EXTRACT_SYSTEM_PROMPT.includes(cat),
+        `FREE_EXTRACT_SYSTEM_PROMPT missing category: ${cat}`
+      );
+      assert.ok(
+        MOTIVATION_SYSTEM_PROMPT.includes(cat),
+        `MOTIVATION_SYSTEM_PROMPT missing category: ${cat}`
+      );
+      assert.ok(
+        PHOTO_VISION_PROMPT.includes(cat),
+        `PHOTO_VISION_PROMPT missing category: ${cat}`
+      );
     }
     assert.equal(resolveCategoryAlias("车位"), "parking");
     assert.equal(

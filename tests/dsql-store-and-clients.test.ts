@@ -119,6 +119,13 @@ describe("DSQL row mappers and IAM auth token caching", () => {
     const refreshed = await getCachedDsqlAuthToken(mockSigner);
     assert.equal(signCalls, 2);
     assert.equal(refreshed, "signed-token-2");
+
+    // Concurrent bypassCache=true refreshes (e.g. simultaneous 28P01 retries) coalesce onto 1 inflight sign call
+    const concurrentBypassTokens = await Promise.all(
+      Array.from({ length: 6 }, () => getCachedDsqlAuthToken(mockSigner, true))
+    );
+    assert.equal(signCalls, 3);
+    assert.deepEqual(concurrentBypassTokens, Array(6).fill("signed-token-3"));
   });
 });
 
@@ -242,5 +249,177 @@ describe("DsqlStore SQL batching, connection reuse, and auth retry", () => {
     const spaces = await dsql.getUserSpaces("u-1");
     assert.deepEqual(spaces, []);
     assert.deepEqual(bypassFlags, [false, true]);
+  });
+
+  it("closes both initial and retry DSQL clients when retry connect() also fails after 28P01", async () => {
+    let endCount = 0;
+
+    const dsql = new DsqlStore("test.dsql.us-east-1.on.aws", "us-east-1", async (bypass = false) => ({
+      async connect() {
+        if (!bypass) {
+          throw Object.assign(new Error("expired token"), { code: "28P01" });
+        }
+        throw new Error("network unreachable on retry");
+      },
+      async query() {
+        return { rows: [] };
+      },
+      async end() {
+        endCount += 1;
+      },
+    }));
+
+    await assert.rejects(() => dsql.getUserSpaces("u-1"), /network unreachable on retry/);
+    assert.equal(endCount, 2);
+  });
+
+  it("bumps parent memory sync_version on registerAsset so two-step upload delivers asset on incremental sync", async () => {
+    const executedSql: string[] = [];
+    let storedMemoryRow: Record<string, unknown> | null = null;
+    const storedAssetRows: Record<string, unknown>[] = [];
+
+    const mockClient: DsqlQueryClient = {
+      async connect() {},
+      async query(sql: string, values: unknown[] = []) {
+        const normalized = sql.replace(/\s+/g, " ").trim();
+        executedSql.push(normalized);
+
+        if (normalized.startsWith("SELECT role FROM space_members")) {
+          return { rows: [{ role: "owner" }] };
+        }
+        if (normalized.startsWith("SELECT * FROM memories WHERE memory_id = $1")) {
+          return { rows: storedMemoryRow ? [storedMemoryRow] : [] };
+        }
+        if (normalized.startsWith("INSERT INTO memories")) {
+          storedMemoryRow = {
+            memory_id: values[0],
+            space_id: values[1],
+            thread_id: values[2],
+            creator_id: values[3],
+            lifecycle: values[4],
+            expire_archive_at: values[5],
+            title: values[6],
+            user_note: values[7],
+            attached_url: values[8],
+            location_name: values[9],
+            business_district: values[10],
+            latitude: values[11],
+            longitude: values[12],
+            geofence_radius_m: values[13],
+            geofence_enabled: values[14],
+            ai_fields_json: values[15],
+            user_fields_json: values[16],
+            sync_version: values[17],
+            created_at: values[18],
+            updated_at: values[18],
+          };
+          return { rows: [] };
+        }
+        if (normalized.startsWith("INSERT INTO assets")) {
+          storedAssetRows.push({
+            asset_id: values[0],
+            memory_id: values[1],
+            space_id: values[2],
+            sha256: values[3],
+            s3_original_key: values[4],
+            s3_thumb_key: values[5],
+            mime_type: values[6],
+            byte_size: values[7],
+            width: values[8],
+            height: values[9],
+            ocr_text: values[10],
+            audit_status: "pass",
+            captured_at: values[11],
+            created_at: values[12],
+          });
+          return { rows: [] };
+        }
+        if (normalized.startsWith("UPDATE memories SET sync_version = $3, updated_at = $4")) {
+          if (
+            storedMemoryRow &&
+            storedMemoryRow.space_id === values[0] &&
+            storedMemoryRow.memory_id === values[1]
+          ) {
+            storedMemoryRow = {
+              ...storedMemoryRow,
+              sync_version: values[2],
+              updated_at: values[3],
+            };
+          }
+          return { rows: [] };
+        }
+        if (normalized.startsWith("SELECT * FROM memories WHERE space_id = $1 AND sync_version > $2")) {
+          const since = Number(values[1]);
+          return {
+            rows:
+              storedMemoryRow && Number(storedMemoryRow.sync_version) > since
+                ? [storedMemoryRow]
+                : [],
+          };
+        }
+        if (normalized.startsWith("SELECT * FROM assets WHERE space_id = $1 ORDER BY")) {
+          return { rows: storedAssetRows.slice() };
+        }
+        if (normalized.startsWith("SELECT * FROM assets WHERE space_id = $1 AND memory_id = ANY")) {
+          const targetIds = new Set(values[1] as string[]);
+          return {
+            rows: storedAssetRows.filter((a) => targetIds.has(String(a.memory_id))),
+          };
+        }
+        if (normalized.startsWith("SELECT * FROM memory_links WHERE space_id = $1 AND sync_version > $2")) {
+          return { rows: [] };
+        }
+        if (normalized.startsWith("SELECT * FROM space_members WHERE space_id = $1")) {
+          return { rows: [] };
+        }
+        return { rows: [] };
+      },
+      async end() {},
+    };
+
+    const dsql = new DsqlStore("test.dsql.us-east-1.on.aws", "us-east-1", async () => mockClient);
+
+    // Step 1: Client A creates memory card before S3 upload completes
+    const mem = await dsql.upsertMemory("u-1", {
+      spaceId: "sp-1",
+      title: "演唱会电子票",
+    });
+
+    // Step 2: Client B syncs cursor 0 -> gets memory at cursor1, 0 assets yet
+    const sync1 = await dsql.syncSpaceChanges("u-1", "sp-1", 0);
+    assert.equal(sync1.memories.length, 1);
+    assert.equal(sync1.assets.length, 0);
+    const cursor1 = sync1.nextCursor;
+
+    // Step 3: Client A finishes S3 PUT and registers asset -> bumps parent memory sync_version in transaction
+    const asset = await dsql.registerAsset("u-1", {
+      memoryId: mem.memoryId,
+      spaceId: "sp-1",
+      sha256: "a".repeat(64),
+      s3OriginalKey: "spaces/sp-1/original/ticket.jpg",
+      mimeType: "image/jpeg",
+      byteSize: 40960,
+      width: 1080,
+      height: 2400,
+      ocrText: "内场 A 区",
+    });
+
+    // Step 4: Client B incremental sync(cursor1) MUST deliver the newly registered asset
+    const sync2 = await dsql.syncSpaceChanges("u-1", "sp-1", cursor1);
+    assert.ok(sync2.nextCursor > cursor1);
+    assert.equal(sync2.memories.length, 1);
+    assert.equal(sync2.assets.length, 1);
+    assert.equal(sync2.assets[0].assetId, asset.assetId);
+    assert.equal(sync2.assets[0].width, 1080);
+
+    // Step 5: Subsequent sync(cursor2) sees 0 changed memories and skips the assets table scan
+    executedSql.length = 0;
+    const sync3 = await dsql.syncSpaceChanges("u-1", "sp-1", sync2.nextCursor);
+    assert.equal(sync3.memories.length, 0);
+    assert.equal(sync3.assets.length, 0);
+    assert.equal(
+      executedSql.some((s) => s.includes("FROM assets")),
+      false
+    );
   });
 });

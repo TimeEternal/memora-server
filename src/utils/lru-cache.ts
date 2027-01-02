@@ -85,21 +85,21 @@ export class LruTtlCache<K, V> {
   }
 
   set(key: K, value: V, ttlMs = this.defaultTtlMs): boolean {
-    if (ttlMs <= 0) {
-      this.delete(key);
-      return false;
-    }
-
-    const weight = Math.max(0, this.weightOf(value));
-    if (weight > this.maxWeight) {
-      return false; // Single item exceeds entire cache weight budget; skip caching
-    }
-
     const existing = this.store.get(key);
     if (existing) {
       this.deleteNode(key, existing);
     }
 
+    if (!Number.isFinite(ttlMs) || ttlMs <= 0) {
+      return false;
+    }
+
+    const rawWeight = this.weightOf(value);
+    if (!Number.isFinite(rawWeight) || rawWeight < 0 || rawWeight > this.maxWeight) {
+      return false; // Invalid weight or single item exceeds entire cache budget
+    }
+
+    const weight = rawWeight;
     const nowMs = this.now();
     this.evictIfNeeded(weight, nowMs);
 

@@ -385,6 +385,34 @@ describe("HTTP routing and Lambda handler integration", () => {
     assert.equal(asyncPresignStarted, true);
     assert.equal(unauthPresign.status, 403);
     assert.deepEqual(unauthPresign.body, { error: "FORBIDDEN_SPACE_ACCESS" });
+
+    // Even a synchronously throwing custom MediaStorageAdapter cannot preempt 403 space authorization
+    const syncThrowPresign = await routeRequest(
+      {
+        method: "POST",
+        path: "/v1/assets/presign-upload",
+        query: new URLSearchParams(),
+        headers: { authorization: `Bearer ${outsiderToken.accessToken}` },
+        body: {
+          spaceId: alice.defaultSpace.spaceId,
+          mimeType: "image/jpeg",
+          byteSize: 1024,
+          sha256: "abc",
+        },
+      },
+      {
+        store: asyncAuthStore,
+        storage: {
+          createPresignedUploadUrl: (() => {
+            throw new Error("UNSUPPORTED_MIME_TYPE");
+          }) as unknown as NonNullable<
+            NonNullable<Parameters<typeof routeRequest>[1]>["storage"]
+          >["createPresignedUploadUrl"],
+        },
+      }
+    );
+    assert.equal(syncThrowPresign.status, 403);
+    assert.deepEqual(syncThrowPresign.body, { error: "FORBIDDEN_SPACE_ACCESS" });
     void outsider;
 
     // Pluggable media cover and POI adapters work via Lambda handler

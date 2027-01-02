@@ -62,17 +62,15 @@ export async function getCachedDsqlAuthToken(
   signer: DsqlSigner,
   bypassCache = false
 ): Promise<string> {
-  if (bypassCache) {
-    signerTokenCache.delete(signer);
-  }
-
-  const nowMs = Date.now();
   const state = signerTokenCache.get(signer);
-  if (state?.token && nowMs < state.expiresAtMs) {
-    return state.token;
-  }
   if (state?.inflight) {
     return state.inflight;
+  }
+  if (!bypassCache && state?.token && Date.now() < state.expiresAtMs) {
+    return state.token;
+  }
+  if (bypassCache && state) {
+    signerTokenCache.delete(signer);
   }
 
   const inflight = (async () => {

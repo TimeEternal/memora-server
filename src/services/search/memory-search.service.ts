@@ -441,7 +441,7 @@ export function findHighlightSpans(text: string, query: string): HighlightSpan[]
 export function extractExcerpt(
   text: string,
   query: string,
-  maxLength = 88
+  maxLength = SEARCH_DEFAULT_EXCERPT_LENGTH
 ): ExcerptResult {
   const cleaned = text.trim();
   if (!cleaned) {

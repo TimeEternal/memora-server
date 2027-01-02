@@ -300,21 +300,29 @@ describe("web-image helpers", () => {
     assert.equal(cover1?.source, "bing_s3");
     assert.deepEqual(cover2, cover1);
 
-    // 4. readWebCoverFromS3 serves hot cover from byte-bounded LRU cache
+    // 4. readWebCoverFromS3 coalesces concurrent S3 GetObject calls via singleflight and caches hot covers
     const coverReadCache = new LruTtlCache<
       string,
-      NonNullable<Awaited<ReturnType<typeof readWebCoverFromS3>>>
+      Awaited<ReturnType<typeof readWebCoverFromS3>>
     >({
       maxEntries: 8,
       defaultTtlMs: 60_000,
       maxWeight: 1024 * 1024,
-      weightOf: (v) => v.base64.length,
+      weightOf: (v) => (v ? v.base64.length : 0),
     });
-    const r1 = await readWebCoverFromS3("spaces/web-covers/photo_test.png", stubS3, coverReadCache);
-    const r2 = await readWebCoverFromS3("spaces/web-covers/photo_test.png", stubS3, coverReadCache);
+    const concurrentReads = await Promise.all(
+      Array.from({ length: 6 }, () =>
+        readWebCoverFromS3("spaces/web-covers/photo_test.png", stubS3, coverReadCache)
+      )
+    );
+    const cachedFollowUp = await readWebCoverFromS3(
+      "spaces/web-covers/photo_test.png",
+      stubS3,
+      coverReadCache
+    );
     assert.equal(s3GetCount, 1);
-    assert.equal(r1?.contentType, "image/png");
-    assert.deepEqual(r2, r1);
+    assert.equal(concurrentReads[0]?.contentType, "image/png");
+    assert.deepEqual(cachedFollowUp, concurrentReads[0]);
   });
 });
 
