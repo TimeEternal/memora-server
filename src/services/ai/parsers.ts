@@ -1,15 +1,20 @@
-import type { ExtractedFields } from "../../types/domain.js";
+import {
+  inferCategoryFromText,
+  normalizeMemoryCategory,
+  type MemoryCategory,
+} from "../../domain/memory-categories.js";
+import type { ExtractedFields, VoiceIntent } from "../../types/domain.js";
 import { AppError } from "../../utils/errors.js";
 import { isPlainObject } from "../../utils/validation.js";
 
-const EXTRACTED_CATEGORIES = new Set<NonNullable<ExtractedFields["category"]>>([
-  "coupon",
-  "dining",
-  "notice",
-  "order",
-  "reference",
-  "other",
-]);
+const MAX_EXTRACTED_TITLE_LENGTH = 40;
+const MAX_CARD_TITLE_LENGTH = 24;
+const MAX_MOTIVATION_TAG_LENGTH = 10;
+const MAX_VOICE_REASON_LENGTH = 30;
+const MAX_ENTITY_QUERY_LENGTH = 12;
+const MAX_IMPLICIT_TAGS = 5;
+const DEFAULT_LLM_VOICE_CONFIDENCE = 0.85;
+const FALLBACK_HEURISTIC_CONFIDENCE = 0.65;
 
 export function stripThinkTags(raw: string): string {
   return raw.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
@@ -75,14 +80,13 @@ export function normalizeExtractedFields(
   parsed: Record<string, unknown>,
   usedModel: string
 ): ExtractedFields {
-  const category: ExtractedFields["category"] =
-    typeof parsed.category === "string" &&
-    EXTRACTED_CATEGORIES.has(parsed.category as NonNullable<ExtractedFields["category"]>)
-      ? (parsed.category as ExtractedFields["category"])
-      : "other";
+  const category = normalizeMemoryCategory(parsed.category, "other");
 
   return {
-    title: typeof parsed.title === "string" ? parsed.title.slice(0, 40) : undefined,
+    title:
+      typeof parsed.title === "string"
+        ? parsed.title.slice(0, MAX_EXTRACTED_TITLE_LENGTH)
+        : undefined,
     category,
     expiryDate: typeof parsed.expiryDate === "string" ? parsed.expiryDate : null,
     expiryYearConfirmed: Boolean(parsed.expiryYearConfirmed),
@@ -95,7 +99,7 @@ export function normalizeExtractedFields(
     pickupOrVoucherCode:
       typeof parsed.pickupOrVoucherCode === "string" ? parsed.pickupOrVoucherCode : null,
     amountPaid: typeof parsed.amountPaid === "string" ? parsed.amountPaid : null,
-    implicitTags: asStringList(parsed.implicitTags, 5),
+    implicitTags: asStringList(parsed.implicitTags, MAX_IMPLICIT_TAGS),
     suggestedRemindHint:
       typeof parsed.suggestedRemindHint === "string" ? parsed.suggestedRemindHint : null,
     modelSource: `openrouter-free:${usedModel}`,
@@ -111,7 +115,7 @@ export function normalizePhotoVisionResult(
   motivationTag: string;
   motivationSummary: string;
   sceneDesc: string;
-  category: string;
+  category: MemoryCategory;
   merchantOrPlace: string | null;
   suggestedRemindHint: string | null;
   implicitTags: string[];
@@ -124,17 +128,17 @@ export function normalizePhotoVisionResult(
 
   return {
     title: titleVal
-      ? titleVal.slice(0, 24)
+      ? titleVal.slice(0, MAX_CARD_TITLE_LENGTH)
       : locationName
         ? `${locationName} 拾忆`
         : "实拍记忆",
-    motivationTag: tagVal ? tagVal.slice(0, 10) : "画面记录",
+    motivationTag: tagVal ? tagVal.slice(0, MAX_MOTIVATION_TAG_LENGTH) : "画面记录",
     motivationSummary: summaryVal ?? (sceneDesc || "已看懂照片画面并归档"),
     sceneDesc,
-    category: asNullableNonEmptyString(parsed.category) ?? "other",
+    category: normalizeMemoryCategory(parsed.category, "other"),
     merchantOrPlace: asNullableNonEmptyString(parsed.merchantOrPlace) ?? locationName ?? null,
     suggestedRemindHint: asNullableNonEmptyString(parsed.suggestedRemindHint),
-    implicitTags: asStringList(parsed.implicitTags, 5),
+    implicitTags: asStringList(parsed.implicitTags, MAX_IMPLICIT_TAGS),
     model: modelLabel,
   };
 }
@@ -144,7 +148,7 @@ export function normalizeVoiceRouteResult(
   validMemoryIds: ReadonlySet<string>,
   modelLabel: string
 ): {
-  intent: "save" | "ask";
+  intent: VoiceIntent;
   confidence: number;
   reason: string;
   matchedMemoryIds: string[];
@@ -163,13 +167,16 @@ export function normalizeVoiceRouteResult(
   const rawConfidence =
     typeof parsed.confidence === "number" && Number.isFinite(parsed.confidence)
       ? parsed.confidence
-      : 0.85;
+      : DEFAULT_LLM_VOICE_CONFIDENCE;
   const confidence = Math.min(Math.max(rawConfidence, 0), 1);
 
   return {
     intent: parsed.intent,
     confidence,
-    reason: typeof parsed.reason === "string" ? parsed.reason.slice(0, 30) : "AI 语义判定",
+    reason:
+      typeof parsed.reason === "string"
+        ? parsed.reason.slice(0, MAX_VOICE_REASON_LENGTH)
+        : "AI 语义判定",
     matchedMemoryIds: parsed.intent === "ask" ? matchedIds : [],
     directAnswer:
       parsed.intent === "ask" ? asNullableNonEmptyString(parsed.directAnswer) : null,
@@ -177,7 +184,10 @@ export function normalizeVoiceRouteResult(
   };
 }
 
-export function fastExtractEntityForImage(text: string): { queryZh: string; category: string } {
+export function fastExtractEntityForImage(text: string): {
+  queryZh: string;
+  category: MemoryCategory;
+} {
   // Strip time/intent filler words cleanly without deleting the restaurant/entity name that follows.
   const cleaned = text
     .replace(
@@ -187,29 +197,14 @@ export function fastExtractEntityForImage(text: string): { queryZh: string; cate
     .replace(/[，。！？,!?、\s]+/g, " ")
     .trim();
 
-  let category = "other";
-  if (
-    /火锅|烧烤|烧肉|烤肉|餐厅|咖啡|奶茶|好吃|想吃|去吃|面馆|日料|湘菜|川菜|粤菜|海底捞|外婆家|新白鹿|烤鱼|拉面|寿司/.test(
-      text
-    )
-  ) {
-    category = "dining";
-  } else if (/旅游|攻略|景点|大理|云南|西湖|海边|民宿|酒店|三亚|新疆/.test(text)) {
-    category = "travel";
-  } else if (/停车|车位|车库/.test(text)) {
-    category = "parking";
-  } else if (/书桌|装修|沙发|家具|灯具/.test(text)) {
-    category = "reference";
-  }
-
   return {
-    queryZh: (cleaned.length >= 2 ? cleaned : text).slice(0, 12),
-    category,
+    queryZh: (cleaned.length >= 2 ? cleaned : text).slice(0, MAX_ENTITY_QUERY_LENGTH),
+    category: inferCategoryFromText(text),
   };
 }
 
 export function fallbackVoiceIntentHeuristic(voiceText: string): {
-  intent: "save" | "ask";
+  intent: VoiceIntent;
   confidence: number;
   reason: string;
   matchedMemoryIds: string[];
@@ -223,7 +218,7 @@ export function fallbackVoiceIntentHeuristic(voiceText: string): {
 
   return {
     intent: looksLikeAsk ? "ask" : "save",
-    confidence: 0.65,
+    confidence: FALLBACK_HEURISTIC_CONFIDENCE,
     reason: "端侧规则降级判定",
     matchedMemoryIds: [],
     directAnswer: null,

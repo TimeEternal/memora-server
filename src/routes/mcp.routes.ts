@@ -1,10 +1,24 @@
 import {
-  parseMemoryQuery,
-  searchAccessibleMemories,
-} from "../services/search/memory-search.service.js";
-import { asFiniteNumber, asOptionalTrimmedString, asTrimmedString } from "../utils/validation.js";
+  JSON_RPC_INVALID_PARAMS,
+  JSON_RPC_INVALID_REQUEST,
+  JSON_RPC_METHOD_NOT_FOUND,
+  MCP_DEFAULT_DEADLINE_LIMIT,
+  MCP_MAX_DEADLINE_LIMIT,
+  SEARCH_CANDIDATE_FETCH_LIMIT,
+  SEARCH_DEFAULT_LIMIT,
+  SERVICE_NAME,
+  SERVICE_VERSION,
+} from "../config/constants.js";
+import { executeAccessibleMemorySearch } from "../services/search/memory-search.service.js";
+import {
+  asFiniteNumber,
+  asOptionalTrimmedString,
+  asTrimmedString,
+  isPlainObject,
+} from "../utils/validation.js";
 import type { HttpRequestContext, HttpResponsePayload, RouteDeps } from "./types.js";
 
+const DEFAULT_MCP_VERSION = "2024-11-05";
 const SUPPORTED_MCP_VERSIONS = new Set(["2024-11-05", "2025-03-26", "2025-06-18"]);
 
 interface JsonRpcErrorPayload {
@@ -19,11 +33,27 @@ interface JsonRpcResponse {
   error?: JsonRpcErrorPayload;
 }
 
+export interface McpToolExecutionResult {
+  payload: unknown;
+  isError: boolean;
+}
+
+export interface McpReadOnlyToolDescriptor {
+  readonly name: string;
+  readonly description: string;
+  readonly inputSchema: Record<string, unknown>;
+  readonly execute: (
+    userId: string,
+    args: Record<string, unknown>,
+    deps: RouteDeps
+  ) => Promise<McpToolExecutionResult>;
+}
+
 function negotiateVersion(clientVersion: unknown): string {
   if (typeof clientVersion === "string" && SUPPORTED_MCP_VERSIONS.has(clientVersion)) {
     return clientVersion;
   }
-  return "2024-11-05";
+  return DEFAULT_MCP_VERSION;
 }
 
 function jsonRpcError(
@@ -49,154 +79,106 @@ function jsonRpcOk(id: string | number | null, result: unknown): HttpResponsePay
   return { status: 200, body: payload };
 }
 
-function isObjectRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
-function getMcpToolDefinitions(): Array<Record<string, unknown>> {
-  return [
-    {
-      name: "search_memories",
-      description:
-        "Search the authenticated user's accessible cloud memories (title, user notes, location, tags, OCR text). Supports OCR-space-tolerant Chinese matching, Pinyin initials/syllables, and inline filters such as '券:西湖', 'in:周末聚餐', '7d', '上个月', and 'archived:'. Read-only.",
-      inputSchema: {
-        type: "object",
-        properties: {
-          query: {
-            type: "string",
-            description: "Natural-language keywords, Pinyin, and/or inline filters.",
-          },
-          spaceId: {
-            type: "string",
-            description: "Optional space ID filter.",
-          },
-          includeArchived: {
-            type: "boolean",
-            description: "Whether to include archived/used memories (default false).",
-          },
-          limit: {
-            type: "integer",
-            description: "Maximum number of hits to return (default 20, max 100).",
-          },
+/**
+ * Declarative read-only MCP tool registry.
+ * Co-locates JSON schema metadata with its handler so adding a new read-only tool
+ * requires registering a single descriptor entry.
+ */
+export const MCP_READ_ONLY_TOOLS: readonly McpReadOnlyToolDescriptor[] = [
+  {
+    name: "search_memories",
+    description:
+      "Search the authenticated user's accessible cloud memories (title, user notes, location, tags, OCR text). Supports OCR-space-tolerant Chinese matching, Pinyin initials/syllables, and inline filters such as '券:西湖', 'in:周末聚餐', '7d', '上个月', and 'archived:'. Read-only.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: {
+          type: "string",
+          description: "Natural-language keywords, Pinyin, and/or inline filters.",
         },
-        required: ["query"],
-      },
-    },
-    {
-      name: "get_memory_detail",
-      description:
-        "Fetch full structured detail, OCR evidence, and related thread links for a single accessible memory by ID. Strictly read-only and scoped to spaces the user belongs to.",
-      inputSchema: {
-        type: "object",
-        properties: {
-          memoryId: {
-            type: "string",
-            description: "ID of the memory to retrieve.",
-          },
+        spaceId: {
+          type: "string",
+          description: "Optional space ID filter.",
         },
-        required: ["memoryId"],
-      },
-    },
-    {
-      name: "list_upcoming_deadlines",
-      description:
-        "List proactive upcoming deadline and nearby geofence recommendations for the authenticated user.",
-      inputSchema: {
-        type: "object",
-        properties: {
-          businessDistrict: {
-            type: "string",
-            description: "Optional current district name (e.g. '西湖商圈').",
-          },
-          latitude: {
-            type: "number",
-            description: "Optional current latitude.",
-          },
-          longitude: {
-            type: "number",
-            description: "Optional current longitude.",
-          },
-          limit: {
-            type: "integer",
-            description: "Maximum number of items (default 5, max 20).",
-          },
+        includeArchived: {
+          type: "boolean",
+          description: "Whether to include archived/used memories (default false).",
+        },
+        limit: {
+          type: "integer",
+          description: "Maximum number of hits to return (default 20, max 100).",
         },
       },
+      required: ["query"],
     },
-    {
-      name: "list_spaces",
-      description:
-        "List personal and shared memory spaces the authenticated user has access to, including active memory counts.",
-      inputSchema: {
-        type: "object",
-        properties: {},
-      },
-    },
-  ];
-}
-
-async function executeReadOnlyTool(
-  userId: string,
-  name: string,
-  args: Record<string, unknown>,
-  deps: RouteDeps
-): Promise<{ payload: unknown; isError: boolean }> {
-  const activeStore = deps.store;
-
-  switch (name) {
-    case "search_memories": {
+    async execute(userId, args, deps) {
       if (typeof args.query !== "string") {
         return { payload: { error: "query must be a string" }, isError: true };
       }
-      const query = args.query.trim();
-      const spaceId = asOptionalTrimmedString(args.spaceId);
-      const parsed = parseMemoryQuery(query);
-      const includeArchived = Boolean(args.includeArchived) || parsed.includeArchived;
-      const rawLimit = asFiniteNumber(args.limit) ?? 20;
-      const limit = Math.max(1, Math.min(100, Math.floor(rawLimit)));
-
-      const accessible = await activeStore.listAccessibleMemories(userId, {
-        spaceId,
-        includeArchived,
-        limit: 500,
+      const res = await executeAccessibleMemorySearch(deps.store, userId, {
+        query: args.query,
+        spaceId: asOptionalTrimmedString(args.spaceId),
+        includeArchived: Boolean(args.includeArchived),
+        limit: asFiniteNumber(args.limit) ?? SEARCH_DEFAULT_LIMIT,
       });
-      const res = searchAccessibleMemories({
-        memories: accessible.memories,
-        spacesById: accessible.spacesById,
-        ocrByMemoryId: accessible.ocrByMemoryId,
-        query,
-        spaceId,
-        includeArchived,
-        limit,
-      });
-      return {
-        payload: {
-          query,
-          parsedFilters: res.parsedFilters,
-          conflict: res.conflict,
-          total: res.total,
-          hits: res.hits,
+      return { payload: res, isError: false };
+    },
+  },
+  {
+    name: "get_memory_detail",
+    description:
+      "Fetch full structured detail, OCR evidence, and related thread links for a single accessible memory by ID. Strictly read-only and scoped to spaces the user belongs to.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        memoryId: {
+          type: "string",
+          description: "ID of the memory to retrieve.",
         },
-        isError: false,
-      };
-    }
-
-    case "get_memory_detail": {
+      },
+      required: ["memoryId"],
+    },
+    async execute(userId, args, deps) {
       const memoryId = asTrimmedString(args.memoryId);
       if (!memoryId) {
         return { payload: { error: "memoryId is required" }, isError: true };
       }
-      const detail = await activeStore.getAccessibleMemoryDetail(userId, memoryId);
+      const detail = await deps.store.getAccessibleMemoryDetail(userId, memoryId);
       if (!detail) {
         return { payload: { error: "MEMORY_NOT_FOUND" }, isError: true };
       }
       return { payload: detail, isError: false };
-    }
-
-    case "list_upcoming_deadlines": {
-      const rawLimit = asFiniteNumber(args.limit) ?? 5;
-      const limit = Math.max(1, Math.min(20, Math.floor(rawLimit)));
-      const recommendations = await activeStore.computeContextRecommendations(userId, {
+    },
+  },
+  {
+    name: "list_upcoming_deadlines",
+    description:
+      "List proactive upcoming deadline and nearby geofence recommendations for the authenticated user.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        businessDistrict: {
+          type: "string",
+          description: "Optional current district name (e.g. '西湖商圈').",
+        },
+        latitude: {
+          type: "number",
+          description: "Optional current latitude.",
+        },
+        longitude: {
+          type: "number",
+          description: "Optional current longitude.",
+        },
+        limit: {
+          type: "integer",
+          description: "Maximum number of items (default 5, max 20).",
+        },
+      },
+    },
+    async execute(userId, args, deps) {
+      const rawLimit = asFiniteNumber(args.limit) ?? MCP_DEFAULT_DEADLINE_LIMIT;
+      const limit = Math.max(1, Math.min(MCP_MAX_DEADLINE_LIMIT, Math.floor(rawLimit)));
+      const recommendations = await deps.store.computeContextRecommendations(userId, {
         businessDistrict: asOptionalTrimmedString(args.businessDistrict),
         latitude: asFiniteNumber(args.latitude),
         longitude: asFiniteNumber(args.longitude),
@@ -206,14 +188,25 @@ async function executeReadOnlyTool(
         payload: { count: recommendations.length, recommendations },
         isError: false,
       };
-    }
-
-    case "list_spaces": {
-      const spaces = await activeStore.getUserSpaces(userId);
-      const accessible = await activeStore.listAccessibleMemories(userId, {
-        includeArchived: false,
-        limit: 500,
-      });
+    },
+  },
+  {
+    name: "list_spaces",
+    description:
+      "List personal and shared memory spaces the authenticated user has access to, including active memory counts.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+    },
+    async execute(userId, _args, deps) {
+      // Run independent space list and active memory count reads concurrently
+      const [spaces, accessible] = await Promise.all([
+        deps.store.getUserSpaces(userId),
+        deps.store.listAccessibleMemories(userId, {
+          includeArchived: false,
+          limit: SEARCH_CANDIDATE_FETCH_LIMIT,
+        }),
+      ]);
       const counts = new Map<string, number>();
       for (const mem of accessible.memories) {
         counts.set(mem.spaceId, (counts.get(mem.spaceId) ?? 0) + 1);
@@ -226,12 +219,19 @@ async function executeReadOnlyTool(
         updatedAt: sp.updatedAt,
       }));
       return { payload: { count: enriched.length, spaces: enriched }, isError: false };
-    }
+    },
+  },
+];
 
-    default:
-      return { payload: { error: `Unknown tool: ${name}` }, isError: true };
-  }
-}
+const MCP_TOOLS_BY_NAME = new Map<string, McpReadOnlyToolDescriptor>(
+  MCP_READ_ONLY_TOOLS.map((tool) => [tool.name, tool])
+);
+
+const MCP_TOOL_DEFINITIONS = MCP_READ_ONLY_TOOLS.map((tool) => ({
+  name: tool.name,
+  description: tool.description,
+  inputSchema: tool.inputSchema,
+}));
 
 /**
  * Authenticated, strictly read-only remote MCP endpoint (`POST /v1/mcp`)
@@ -253,7 +253,7 @@ export async function handleMcpRoutes(
     typeof rawId === "string" || typeof rawId === "number" || rawId === null ? rawId : null;
 
   if (body.jsonrpc !== "2.0" || typeof body.method !== "string" || !body.method.trim()) {
-    return jsonRpcError(id, -32600, "Invalid JSON-RPC 2.0 request");
+    return jsonRpcError(id, JSON_RPC_INVALID_REQUEST, "Invalid JSON-RPC 2.0 request");
   }
 
   const method = body.method.trim();
@@ -263,7 +263,7 @@ export async function handleMcpRoutes(
     return { status: 202, body: { ok: true } };
   }
 
-  const params = isObjectRecord(body.params) ? body.params : {};
+  const params = isPlainObject(body.params) ? body.params : {};
 
   switch (method) {
     case "initialize":
@@ -273,8 +273,8 @@ export async function handleMcpRoutes(
           tools: {},
         },
         serverInfo: {
-          name: "memora-server",
-          version: "0.3-prototype",
+          name: SERVICE_NAME,
+          version: SERVICE_VERSION,
         },
       });
 
@@ -283,23 +283,31 @@ export async function handleMcpRoutes(
 
     case "tools/list":
       return jsonRpcOk(id, {
-        tools: getMcpToolDefinitions(),
+        tools: MCP_TOOL_DEFINITIONS,
       });
 
     case "tools/call": {
       if (typeof params.name !== "string" || !params.name.trim()) {
-        return jsonRpcError(id, -32602, "Invalid tool call params: name is required");
+        return jsonRpcError(
+          id,
+          JSON_RPC_INVALID_PARAMS,
+          "Invalid tool call params: name is required"
+        );
       }
-      if (params.arguments !== undefined && !isObjectRecord(params.arguments)) {
-        return jsonRpcError(id, -32602, "Invalid tool call params: arguments must be an object");
+      if (params.arguments !== undefined && !isPlainObject(params.arguments)) {
+        return jsonRpcError(
+          id,
+          JSON_RPC_INVALID_PARAMS,
+          "Invalid tool call params: arguments must be an object"
+        );
       }
+      const toolName = params.name.trim();
+      const descriptor = MCP_TOOLS_BY_NAME.get(toolName);
       const toolArgs = (params.arguments as Record<string, unknown> | undefined) ?? {};
-      const { payload, isError } = await executeReadOnlyTool(
-        userId,
-        params.name.trim(),
-        toolArgs,
-        deps
-      );
+      const { payload, isError } = descriptor
+        ? await descriptor.execute(userId, toolArgs, deps)
+        : { payload: { error: `Unknown tool: ${toolName}` }, isError: true };
+
       return jsonRpcOk(id, {
         content: [
           {
@@ -312,6 +320,6 @@ export async function handleMcpRoutes(
     }
 
     default:
-      return jsonRpcError(id, -32601, `Method not found: ${method}`);
+      return jsonRpcError(id, JSON_RPC_METHOD_NOT_FOUND, `Method not found: ${method}`);
   }
 }

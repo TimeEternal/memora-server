@@ -1,4 +1,10 @@
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
+import {
+  JSON_UTF8_CONTENT_TYPE,
+  MAX_LOCAL_BODY_BYTES,
+  SERVICE_NAME,
+  SERVICE_VERSION,
+} from "./config/constants.js";
 import { DEFAULT_DEV_JWT_SECRET, env } from "./config/env.js";
 import { handlePublicAiGeoRoutes } from "./routes/ai-geo.routes.js";
 import { handleAuthRoutes } from "./routes/auth.routes.js";
@@ -15,7 +21,6 @@ import { parseJsonObject } from "./utils/validation.js";
 export type { HttpRequestContext, HttpResponsePayload, RouteDeps };
 
 const activeStore: MemoraStore = createDsqlStoreFromEnv() ?? store;
-const MAX_LOCAL_BODY_BYTES = 5 * 1024 * 1024; // 5 MB cap (covers 2.8 MB base64 photo + metadata)
 
 function findHeaderCaseInsensitive(
   headers: Record<string, string | undefined>,
@@ -24,6 +29,9 @@ function findHeaderCaseInsensitive(
   const direct = headers[target];
   if (direct !== undefined) return direct;
   const targetLower = target.toLowerCase();
+  const directLower = headers[targetLower];
+  if (directLower !== undefined) return directLower;
+
   for (const [key, value] of Object.entries(headers)) {
     if (key.toLowerCase() === targetLower && value !== undefined) {
       return value;
@@ -32,13 +40,17 @@ function findHeaderCaseInsensitive(
   return "";
 }
 
-function getBearerUserId(headers: Record<string, string | undefined>): string {
+function getBearerUserId(
+  headers: Record<string, string | undefined>,
+  deps: RouteDeps
+): string {
   const authHeader = findHeaderCaseInsensitive(headers, "authorization");
   const match = authHeader.match(/^Bearer\s+(.+)$/i);
   if (!match) {
     throw new AppError(401, "UNAUTHORIZED");
   }
-  const payload = verifyToken(match[1].trim(), "access");
+  const verifyFn = deps.auth?.verifyToken ?? verifyToken;
+  const payload = verifyFn(match[1].trim(), "access");
   return payload.sub;
 }
 
@@ -54,8 +66,8 @@ export async function routeRequest(
       return {
         status: 200,
         body: {
-          service: "memora-server",
-          version: "0.3-prototype",
+          service: SERVICE_NAME,
+          version: SERVICE_VERSION,
           storageBackend: env.dsqlClusterEndpoint ? "aurora-dsql" : "in-memory-prototype",
           freeAiEnabled: Boolean(
             env.modelScopeApiKey || env.openRouterApiKey || env.zhipuApiKey
@@ -69,11 +81,11 @@ export async function routeRequest(
     const authResponse = await handleAuthRoutes(ctx, deps);
     if (authResponse) return authResponse;
 
-    const publicAiGeoResponse = await handlePublicAiGeoRoutes(ctx);
+    const publicAiGeoResponse = await handlePublicAiGeoRoutes(ctx, deps);
     if (publicAiGeoResponse) return publicAiGeoResponse;
 
     // Protected routes below
-    const userId = getBearerUserId(headers);
+    const userId = getBearerUserId(headers, deps);
 
     const mcpResponse = await handleMcpRoutes(ctx, userId, deps);
     if (mcpResponse) return mcpResponse;
@@ -129,7 +141,7 @@ export async function handler(
     } catch {
       return {
         statusCode: 400,
-        headers: { "Content-Type": "application/json; charset=utf-8" },
+        headers: { "Content-Type": JSON_UTF8_CONTENT_TYPE },
         body: JSON.stringify({ error: "INVALID_JSON_BODY" }),
       };
     }
@@ -158,7 +170,7 @@ export async function handler(
   return {
     statusCode: res.status,
     headers: {
-      "Content-Type": "application/json; charset=utf-8",
+      "Content-Type": JSON_UTF8_CONTENT_TYPE,
       ...(res.headers ?? {}),
     },
     body: JSON.stringify(res.body),
@@ -167,6 +179,11 @@ export async function handler(
 
 // Local prototype server entrypoint
 async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const declaredLen = Number(req.headers["content-length"]);
+  if (Number.isFinite(declaredLen) && declaredLen > MAX_LOCAL_BODY_BYTES) {
+    throw new AppError(413, "PAYLOAD_TOO_LARGE");
+  }
+
   const chunks: Buffer[] = [];
   let totalBytes = 0;
 
@@ -179,7 +196,13 @@ async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknow
     chunks.push(buf);
   }
 
-  const raw = Buffer.concat(chunks).toString("utf8");
+  if (chunks.length === 0) {
+    return {};
+  }
+  const raw =
+    chunks.length === 1
+      ? chunks[0].toString("utf8")
+      : Buffer.concat(chunks, totalBytes).toString("utf8");
   return parseJsonObject(raw);
 }
 
@@ -192,7 +215,7 @@ async function handleLocalHttpRequest(req: IncomingMessage, res: ServerResponse)
       body = await readJsonBody(req);
     } catch (err) {
       const mapped = toHttpError(err);
-      res.writeHead(mapped.status, { "Content-Type": "application/json; charset=utf-8" });
+      res.writeHead(mapped.status, { "Content-Type": JSON_UTF8_CONTENT_TYPE });
       res.end(JSON.stringify({ error: mapped.code }));
       return;
     }
@@ -213,7 +236,7 @@ async function handleLocalHttpRequest(req: IncomingMessage, res: ServerResponse)
   }
 
   res.writeHead(result.status, {
-    "Content-Type": "application/json; charset=utf-8",
+    "Content-Type": JSON_UTF8_CONTENT_TYPE,
     ...(result.headers ?? {}),
   });
   res.end(JSON.stringify(result.body));
@@ -232,7 +255,7 @@ if (isMain) {
         err instanceof Error ? err.name : "UnknownError"
       );
       if (!res.headersSent) {
-        res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
+        res.writeHead(500, { "Content-Type": JSON_UTF8_CONTENT_TYPE });
         res.end(JSON.stringify({ error: "INTERNAL_ERROR" }));
       } else {
         res.end();

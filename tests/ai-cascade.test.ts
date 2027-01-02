@@ -4,12 +4,24 @@ import {
   buildRankedMultimodalCascade,
   invokeMultimodalCascadeJson,
   type MultimodalProvider,
+  type MultimodalTierSpec,
 } from "../src/services/ai/cascade.js";
+import {
+  analyzePhotoVisionFree,
+  enrichMotivationFree,
+} from "../src/services/ai.openrouter.js";
+import {
+  isMemoryCategory,
+  matchesMemoryCategory,
+  normalizeMemoryCategory,
+  resolveCategoryAlias,
+} from "../src/domain/memory-categories.js";
 import {
   extractJsonObject,
   extractMessageTextContent,
   fallbackVoiceIntentHeuristic,
   fastExtractEntityForImage,
+  normalizeExtractedFields,
   normalizeVoiceRouteResult,
   stripThinkTags,
 } from "../src/services/ai/parsers.js";
@@ -208,5 +220,197 @@ describe("multimodal cascade failover execution", () => {
       fetchImpl: async () => new Response("error", { status: 503 }),
     });
     assert.equal(res, null);
+  });
+
+  it("supports custom MultimodalTierSpec extensions and unified 12-category registry", () => {
+    const customSpecs: MultimodalTierSpec[] = [
+      {
+        rank: 1,
+        providerPrefix: "local-vllm",
+        url: "http://127.0.0.1:18080/v1/chat/completions",
+        resolveApiKey: () => "local-token",
+        resolveModel: () => "Qwen4-VL",
+      },
+    ];
+    const customCascade = buildRankedMultimodalCascade(
+      {
+        modelScopeApiKey: "",
+        modelScopeModel: "",
+        openRouterApiKey: "",
+        openRouterFreeVisionModel: "",
+        zhipuApiKey: "",
+        zhipuVisionModel: "",
+      },
+      customSpecs
+    );
+    assert.equal(customCascade.length, 1);
+    assert.equal(customCascade[0].label, "local-vllm:Qwen4-VL");
+
+    // Verify lifestyle categories are preserved instead of coerced to "other"
+    for (const cat of ["parking", "pickup", "travel", "medical", "ticket", "recipe"] as const) {
+      assert.equal(isMemoryCategory(cat), true);
+      assert.equal(normalizeMemoryCategory(cat), cat);
+      const fields = normalizeExtractedFields({ category: cat, title: "测试" }, "test-model");
+      assert.equal(fields.category, cat);
+    }
+    assert.equal(resolveCategoryAlias("车位"), "parking");
+    assert.equal(
+      matchesMemoryCategory(
+        { title: "B2-086地下车库", userNote: "", aiFields: { category: "other" } },
+        "parking"
+      ),
+      true
+    );
+  });
+
+  it("auto-enriches analyzePhotoVisionFree prompt with EXIF timestamp and GPS landmark", async () => {
+    // Minimal JPEG with Little-Endian EXIF DateTimeOriginal + GPS (30.23, 120.15)
+    const tiff = Buffer.alloc(160);
+    tiff.write("II", 0, "ascii");
+    tiff.writeUInt16LE(0x002a, 2);
+    tiff.writeUInt32LE(8, 4);
+    tiff.writeUInt16LE(2, 8);
+    // Entry 0: ExifIFD at 40
+    tiff.writeUInt16LE(0x8769, 10);
+    tiff.writeUInt16LE(4, 12);
+    tiff.writeUInt32LE(1, 14);
+    tiff.writeUInt32LE(40, 18);
+    // Entry 1: GPSIFD at 80
+    tiff.writeUInt16LE(0x8825, 22);
+    tiff.writeUInt16LE(4, 24);
+    tiff.writeUInt32LE(1, 26);
+    tiff.writeUInt32LE(80, 30);
+    // ExifSubIFD at 40: 1 entry DateTimeOriginal at 60
+    tiff.writeUInt16LE(1, 40);
+    tiff.writeUInt16LE(0x9003, 42);
+    tiff.writeUInt16LE(2, 44);
+    tiff.writeUInt32LE(20, 46);
+    tiff.writeUInt32LE(58, 50);
+    tiff.write("2027:01:02 18:20:00\0", 58, "ascii");
+    // GPSIFD at 80: 2 entries (Lat at 112, Lon at 136)
+    tiff.writeUInt16LE(2, 80);
+    tiff.writeUInt16LE(0x0002, 82);
+    tiff.writeUInt16LE(5, 84);
+    tiff.writeUInt32LE(3, 86);
+    tiff.writeUInt32LE(112, 90);
+    tiff.writeUInt16LE(0x0004, 94);
+    tiff.writeUInt16LE(5, 96);
+    tiff.writeUInt32LE(3, 98);
+    tiff.writeUInt32LE(136, 102);
+    tiff.writeUInt32LE(30, 112);
+    tiff.writeUInt32LE(1, 116);
+    tiff.writeUInt32LE(14, 120);
+    tiff.writeUInt32LE(1, 124);
+    tiff.writeUInt32LE(0, 128);
+    tiff.writeUInt32LE(1, 132);
+    tiff.writeUInt32LE(120, 136);
+    tiff.writeUInt32LE(1, 140);
+    tiff.writeUInt32LE(9, 144);
+    tiff.writeUInt32LE(1, 148);
+    tiff.writeUInt32LE(0, 152);
+    tiff.writeUInt32LE(1, 156);
+
+    const exifPrefix = Buffer.from("Exif\0\0", "ascii");
+    const app1 = Buffer.alloc(4 + exifPrefix.length + tiff.length);
+    app1[0] = 0xff;
+    app1[1] = 0xe1;
+    app1.writeUInt16BE(2 + exifPrefix.length + tiff.length, 2);
+    exifPrefix.copy(app1, 4);
+    tiff.copy(app1, 10);
+    const jpegBuf = Buffer.concat([
+      Buffer.from([0xff, 0xd8]),
+      app1,
+      Buffer.from([0xff, 0xd9]),
+    ]);
+
+    let capturedPromptText = "";
+    const res = await analyzePhotoVisionFree(
+      { imageBase64: jpegBuf.toString("base64") },
+      {
+        providers: [
+          { rank: 1, label: "mock:vl", url: "https://vl.test", apiKey: "k", model: "vl" },
+        ],
+        resolvePoi: async () => ({
+          poiName: "雷峰塔",
+          poiCategory: "scenic",
+          businessDistrict: "雷峰塔",
+          streetAddress: "南山路15号",
+          isLandmark: true,
+          nearbyCandidates: [],
+          source: "wikipedia_geo",
+        }),
+        fetchImpl: async (_input, init) => {
+          const reqBody = JSON.parse(String(init?.body)) as {
+            messages: Array<{ content: Array<{ type: string; text?: string }> }>;
+          };
+          capturedPromptText =
+            reqBody.messages[0].content.find((c) => c.type === "text")?.text ?? "";
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      category: "travel",
+                      sceneDesc: "夕阳下的古塔",
+                      implicitTags: ["西湖", "古迹"],
+                    }),
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        },
+      }
+    );
+
+    assert.ok(capturedPromptText.includes("照片拍摄地点/地标: 雷峰塔"));
+    assert.ok(capturedPromptText.includes("照片拍摄时间: 2027-01-02 18:20"));
+    assert.equal(res.title, "雷峰塔 拾忆");
+    assert.equal(res.merchantOrPlace, "雷峰塔");
+    assert.equal(res.category, "travel");
+  });
+
+  it("runs enrichMotivationFree LLM and web cover lookup in parallel and guards recent IDs", async () => {
+    const enriched = await enrichMotivationFree(
+      {
+        voiceText: "周末想去吃海底捞火锅",
+        hasLocalPhoto: false,
+        recentMemories: [{ memoryId: "m-real", title: "旧记忆", category: "dining" }],
+      },
+      {
+        providers: [
+          { rank: 1, label: "mock:text", url: "https://txt.test", apiKey: "k", model: "m" },
+        ],
+        findCoverImage: async (qZh) => ({
+          imageUrl: `/v1/media/cover?key=spaces/web-covers/photo_${encodeURIComponent(qZh)}.jpg`,
+          source: "bing_s3",
+        }),
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      title: "海底捞火锅 · 周末想吃",
+                      category: "dining",
+                      matchedRecentMemoryId: "m-hallucinated",
+                      implicitTags: ["火锅", "聚餐"],
+                    }),
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          ),
+      }
+    );
+
+    assert.equal(enriched.category, "dining");
+    assert.equal(enriched.matchedRecentMemoryId, null);
+    assert.equal(enriched.coverImageSource, "bing_s3");
+    assert.ok(enriched.coverImageUrl?.startsWith("/v1/media/cover?"));
   });
 });

@@ -16,10 +16,14 @@ import {
 import {
   buildSceneSearchQuery,
   extractBingImageCandidates,
+  findWebCoverImage,
   isValidWebCoverKey,
+  mirrorImageToS3,
+  readWebCoverFromS3,
   selectWikimediaImageCandidates,
 } from "../src/services/web-image.service.js";
 import { AppError } from "../src/utils/errors.js";
+import { LruTtlCache } from "../src/utils/lru-cache.js";
 
 describe("POI resolver pure helpers and boundary guards", () => {
   it("guards against invalid coordinates and Null Island without hitting network", async () => {
@@ -75,6 +79,63 @@ describe("POI resolver pure helpers and boundary guards", () => {
     });
     assert.equal(parsed?.fullAddress, "杭州市南山路15号");
   });
+
+  it("supports pluggable landmark providers and coalesces nearby ~11m grid lookups via LRU cache", async () => {
+    let providerCalls = 0;
+    const poiCache = new LruTtlCache<string, Awaited<ReturnType<typeof resolveScenicPoi>>>({
+      maxEntries: 32,
+      defaultTtlMs: 60_000,
+    });
+
+    const customLandmarkProvider = {
+      sourceId: "amap_custom",
+      async searchLandmarks() {
+        providerCalls += 1;
+        return [
+          {
+            name: "灵隐寺",
+            category: "scenic" as const,
+            distanceMeters: 42,
+            score: 160,
+          },
+        ];
+      },
+    };
+    const customReverseProvider = {
+      sourceId: "amap_reverse",
+      async reverseGeocode() {
+        return {
+          name: "灵隐寺",
+          district: "西湖区",
+          fullAddress: "杭州市西湖区灵隐路法云弄1号",
+        };
+      },
+    };
+
+    const [first, secondSameGrid] = await Promise.all([
+      resolveScenicPoi(
+        { latitude: 30.24081, longitude: 120.10142 },
+        {
+          cache: poiCache,
+          landmarkProvider: customLandmarkProvider,
+          reverseProvider: customReverseProvider,
+        }
+      ),
+      resolveScenicPoi(
+        { latitude: 30.24084, longitude: 120.10144 },
+        {
+          cache: poiCache,
+          landmarkProvider: customLandmarkProvider,
+          reverseProvider: customReverseProvider,
+        }
+      ),
+    ]);
+
+    assert.equal(providerCalls, 1);
+    assert.equal(first.poiName, "灵隐寺");
+    assert.equal(first.source, "amap_custom");
+    assert.deepEqual(secondSameGrid, first);
+  });
 });
 
 describe("web-image helpers", () => {
@@ -124,6 +185,136 @@ describe("web-image helpers", () => {
       },
     });
     assert.deepEqual(urls, ["https://example.com/hotpot.jpg"]);
+  });
+
+  it("rejects spoofed HTML and tiny icon buffers before S3 PutObject, and caches valid S3 covers", async () => {
+    let s3PutCount = 0;
+    let s3GetCount = 0;
+
+    // Build a valid 640x480 PNG buffer >= 4096 bytes
+    const validPng = Buffer.alloc(5000, 0x11);
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(validPng, 0);
+    validPng.writeUInt32BE(13, 8);
+    validPng.write("IHDR", 12, "ascii");
+    validPng.writeUInt32BE(640, 16);
+    validPng.writeUInt32BE(480, 20);
+
+    // Build a tiny 64x64 PNG icon >= 4096 bytes
+    const tinyIconPng = Buffer.alloc(5000, 0x22);
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(tinyIconPng, 0);
+    tinyIconPng.writeUInt32BE(13, 8);
+    tinyIconPng.write("IHDR", 12, "ascii");
+    tinyIconPng.writeUInt32BE(64, 16);
+    tinyIconPng.writeUInt32BE(64, 20);
+
+    // Build an HTML block page >= 4096 bytes masquerading with Content-Type: image/jpeg
+    const spoofedHtml = Buffer.from(
+      `<!DOCTYPE html><html><body>Access Denied ${"x".repeat(4200)}</body></html>`,
+      "utf8"
+    );
+
+    const stubS3 = {
+      send: async (cmd: { constructor?: { name?: string } }) => {
+        const cmdName = cmd.constructor?.name;
+        if (cmdName === "PutObjectCommand") {
+          s3PutCount += 1;
+          return {};
+        }
+        if (cmdName === "GetObjectCommand") {
+          s3GetCount += 1;
+          return {
+            ContentType: "image/png",
+            Body: {
+              transformToByteArray: async () => new Uint8Array(validPng),
+            },
+          };
+        }
+        return {};
+      },
+    } as unknown as S3Client;
+
+    // 1. Spoofed HTML with image/jpeg header is blocked before S3 upload
+    const htmlRes = await mirrorImageToS3(
+      "https://cdn.test/spoof.jpg",
+      async () =>
+        new Response(spoofedHtml, {
+          status: 200,
+          headers: { "Content-Type": "image/jpeg" },
+        }),
+      stubS3,
+      null
+    );
+    assert.equal(htmlRes, null);
+    assert.equal(s3PutCount, 0);
+
+    // 2. Tiny 64x64 brand icon is blocked before S3 upload
+    const tinyRes = await mirrorImageToS3(
+      "https://cdn.test/icon.png",
+      async () =>
+        new Response(tinyIconPng, {
+          status: 200,
+          headers: { "Content-Type": "image/png" },
+        }),
+      stubS3,
+      null
+    );
+    assert.equal(tinyRes, null);
+    assert.equal(s3PutCount, 0);
+
+    // 3. findWebCoverImage skips bad candidate, mirrors valid 640x480 photo, and caches query
+    const queryCache = new LruTtlCache<string, Awaited<ReturnType<typeof findWebCoverImage>>>({
+      maxEntries: 16,
+      defaultTtlMs: 60_000,
+    });
+    const mockSearchFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.includes("bing.com/images/search")) {
+        return new Response(
+          `<img src="https://tse1.mm.bing.net/th/id/OIP.bad_html" /><img src="https://tse2.mm.bing.net/th/id/OIP.good_dish" />`,
+          { status: 200, headers: { "Content-Type": "text/html" } }
+        );
+      }
+      if (url.includes("OIP.bad_html")) {
+        return new Response(spoofedHtml, {
+          status: 200,
+          headers: { "Content-Type": "image/jpeg" },
+        });
+      }
+      return new Response(validPng, {
+        status: 200,
+        headers: { "Content-Type": "image/png" },
+      });
+    };
+
+    const cover1 = await findWebCoverImage("海底捞", "hotpot", "dining", {
+      fetchImpl: mockSearchFetch,
+      s3Client: stubS3,
+      queryCache,
+    });
+    const cover2 = await findWebCoverImage("海底捞", "hotpot", "dining", {
+      fetchImpl: mockSearchFetch,
+      s3Client: stubS3,
+      queryCache,
+    });
+    assert.equal(s3PutCount, 1);
+    assert.equal(cover1?.source, "bing_s3");
+    assert.deepEqual(cover2, cover1);
+
+    // 4. readWebCoverFromS3 serves hot cover from byte-bounded LRU cache
+    const coverReadCache = new LruTtlCache<
+      string,
+      NonNullable<Awaited<ReturnType<typeof readWebCoverFromS3>>>
+    >({
+      maxEntries: 8,
+      defaultTtlMs: 60_000,
+      maxWeight: 1024 * 1024,
+      weightOf: (v) => v.base64.length,
+    });
+    const r1 = await readWebCoverFromS3("spaces/web-covers/photo_test.png", stubS3, coverReadCache);
+    const r2 = await readWebCoverFromS3("spaces/web-covers/photo_test.png", stubS3, coverReadCache);
+    assert.equal(s3GetCount, 1);
+    assert.equal(r1?.contentType, "image/png");
+    assert.deepEqual(r2, r1);
   });
 });
 

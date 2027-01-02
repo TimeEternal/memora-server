@@ -29,6 +29,11 @@ interface StoredVectorEntry {
   meta: VectorEntryMeta;
 }
 
+interface CoarseCandidate {
+  entry: StoredVectorEntry;
+  dot: number;
+}
+
 export function normalizeVector(vec: Float32Array | number[]): Float32Array {
   const out = new Float32Array(vec.length);
   let sumSq = 0;
@@ -66,8 +71,14 @@ export function quantizeToInt8(unitVec: Float32Array): Int8Array {
 }
 
 function dotInt8(a: Int8Array, b: Int8Array): number {
+  const len = a.length;
+  const limit4 = len - (len & 3);
   let acc = 0;
-  for (let i = 0; i < a.length; i++) {
+  let i = 0;
+  for (; i < limit4; i += 4) {
+    acc += a[i] * b[i] + a[i + 1] * b[i + 1] + a[i + 2] * b[i + 2] + a[i + 3] * b[i + 3];
+  }
+  for (; i < len; i++) {
     acc += a[i] * b[i];
   }
   return acc;
@@ -77,9 +88,15 @@ function dotInt8(a: Int8Array, b: Int8Array): number {
  * Exact cosine similarity for two unit-normalized float32 vectors.
  */
 export function cosineFloat32(a: Float32Array, b: Float32Array): number {
-  if (a.length !== b.length || a.length === 0) return -1;
+  const len = a.length;
+  if (len !== b.length || len === 0) return -1;
+  const limit4 = len - (len & 3);
   let sum = 0;
-  for (let i = 0; i < a.length; i++) {
+  let i = 0;
+  for (; i < limit4; i += 4) {
+    sum += a[i] * b[i] + a[i + 1] * b[i + 1] + a[i + 2] * b[i + 2] + a[i + 3] * b[i + 3];
+  }
+  for (; i < len; i++) {
     sum += a[i] * b[i];
   }
   return sum;
@@ -109,9 +126,49 @@ export function blendVectors(
 }
 
 /**
+ * Bounded binary min-heap maintaining the top-K highest `dot` candidates in O(N + K log K).
+ */
+function pushTopKMinHeap(heap: CoarseCandidate[], item: CoarseCandidate, maxK: number): void {
+  if (heap.length < maxK) {
+    heap.push(item);
+    let idx = heap.length - 1;
+    while (idx > 0) {
+      const parent = (idx - 1) >> 1;
+      if (heap[parent].dot <= heap[idx].dot) break;
+      const tmp = heap[parent];
+      heap[parent] = heap[idx];
+      heap[idx] = tmp;
+      idx = parent;
+    }
+    return;
+  }
+
+  // Replace root (smallest dot in top-K) and sift down
+  heap[0] = item;
+  let idx = 0;
+  const n = heap.length;
+  while (true) {
+    const left = (idx << 1) + 1;
+    const right = left + 1;
+    let smallest = idx;
+    if (left < n && heap[left].dot < heap[smallest].dot) {
+      smallest = left;
+    }
+    if (right < n && heap[right].dot < heap[smallest].dot) {
+      smallest = right;
+    }
+    if (smallest === idx) break;
+    const tmp = heap[idx];
+    heap[idx] = heap[smallest];
+    heap[smallest] = tmp;
+    idx = smallest;
+  }
+}
+
+/**
  * Clean-room two-stage vector index:
  * 1. Filters by space/category/lifecycle metadata and scans a compact Int8
- *    quantized mirror to select top prefilter candidates quickly.
+ *    quantized mirror using a bounded top-K min-heap to select prefilter candidates in O(N + K log K).
  * 2. Re-scores candidates using exact Float32 cosine similarity with both
  *    absolute floor (`minScore`) and relative peak pruning (`topScore - relativeCutoff`).
  */
@@ -167,10 +224,10 @@ export class Int8VectorIndex {
     const minScore = options.minScore ?? 0.55;
     const relativeCutoff = options.relativeCutoff ?? 0.12;
     const includeArchived = Boolean(options.includeArchived);
-    const minInt8Dot = Math.floor((minScore - 0.12) * 127 * 127);
+    let minInt8Dot = Math.floor((minScore - 0.12) * 127 * 127);
 
-    // Stage 1: Filtered Int8 quantized scan
-    const coarse: Array<{ entry: StoredVectorEntry; dot: number }> = [];
+    // Stage 1: Filtered Int8 quantized scan with bounded min-heap threshold ratcheting
+    const shortlistHeap: CoarseCandidate[] = [];
     for (const entry of this.entries.values()) {
       if (entry.meta.lifecycle === "deleted") continue;
       if (entry.meta.lifecycle === "archived" && !includeArchived) continue;
@@ -179,15 +236,21 @@ export class Int8VectorIndex {
 
       const dot = dotInt8(entry.quantized, qInt8);
       if (dot < minInt8Dot) continue;
-      coarse.push({ entry, dot });
+      if (shortlistHeap.length === prefilterLimit && dot <= shortlistHeap[0].dot) {
+        continue;
+      }
+
+      pushTopKMinHeap(shortlistHeap, { entry, dot }, prefilterLimit);
+      if (shortlistHeap.length === prefilterLimit && shortlistHeap[0].dot > minInt8Dot) {
+        minInt8Dot = shortlistHeap[0].dot;
+      }
     }
 
-    coarse.sort((a, b) => b.dot - a.dot);
-    const shortlist = coarse.slice(0, prefilterLimit);
+    if (shortlistHeap.length === 0) return [];
 
     // Stage 2: Exact Float32 cosine re-ranking with peak-relative pruning
     const exactHits: VectorSearchHit[] = [];
-    for (const cand of shortlist) {
+    for (const cand of shortlistHeap) {
       const score = cosineFloat32(cand.entry.exact, qExact);
       if (score >= minScore) {
         exactHits.push({

@@ -1,10 +1,22 @@
 import { OpenRouter } from "@openrouter/sdk";
 import { env } from "../config/env.js";
-import type { ExtractedFields } from "../types/domain.js";
+import {
+  getCategoryDefaultMotivationTag,
+  normalizeMemoryCategory,
+  type MemoryCategory,
+} from "../domain/memory-categories.js";
+import type {
+  CoverImageSource,
+  ExtractedFields,
+  VoiceIntent,
+} from "../types/domain.js";
 import { AppError } from "../utils/errors.js";
+import type { FetchLike } from "../utils/http.js";
+import { inspectBase64ImageHeader } from "../utils/image-metadata.js";
 import {
   buildRankedMultimodalCascade,
   invokeMultimodalCascadeJson,
+  type MultimodalProvider,
 } from "./ai/cascade.js";
 import {
   asNullableNonEmptyString,
@@ -22,7 +34,8 @@ import {
   PHOTO_VISION_PROMPT,
   VOICE_ROUTE_PROMPT,
 } from "./ai/prompts.js";
-import { findWebCoverImage } from "./web-image.service.js";
+import { resolveScenicPoi, type ResolvedPoiResult } from "./poi.service.js";
+import { findWebCoverImage, type WebCoverResult } from "./web-image.service.js";
 
 /**
  * Prototype-only Free Model Channel using @openrouter/sdk and the 6-tier multimodal VL cascade.
@@ -68,13 +81,13 @@ export interface MotivationEnrichResult {
   motivationTag: string;
   motivationSummary: string;
   entityName: string | null;
-  category: string;
+  category: MemoryCategory;
   matchedRecentMemoryId: string | null;
   merchantOrPlace: string | null;
   suggestedRemindHint: string | null;
   implicitTags: string[];
   coverImageUrl: string | null;
-  coverImageSource: "none" | "bing_s3" | "wikimedia_s3" | "wikimedia";
+  coverImageSource: CoverImageSource;
   entitySnippet: string | null;
   model: string;
 }
@@ -93,7 +106,7 @@ export interface PhotoVisionResult {
   motivationTag: string;
   motivationSummary: string;
   sceneDesc: string;
-  category: string;
+  category: MemoryCategory;
   merchantOrPlace: string | null;
   suggestedRemindHint: string | null;
   implicitTags: string[];
@@ -101,7 +114,7 @@ export interface PhotoVisionResult {
 }
 
 export interface VoiceRouteResult {
-  intent: "save" | "ask";
+  intent: VoiceIntent;
   confidence: number;
   reason: string;
   matchedMemoryIds: string[];
@@ -109,11 +122,36 @@ export interface VoiceRouteResult {
   model: string;
 }
 
+export interface AiExecutionDeps {
+  providers?: MultimodalProvider[];
+  fetchImpl?: FetchLike;
+  resolvePoi?: (coords: { latitude: number; longitude: number }) => Promise<ResolvedPoiResult>;
+  findCoverImage?: (
+    queryZh: string,
+    queryEn: string,
+    category: string
+  ) => Promise<WebCoverResult | null>;
+}
+
 const FREE_EXTRACT_TIMEOUT_MS = 15_000;
+const FREE_EXTRACT_MAX_OCR_CHARS = 6_000;
 const FAST_TEXT_TIMEOUT_MS = 5_000;
+const FAST_TEXT_MAX_TOKENS = 300;
 const PHOTO_VISION_TIMEOUT_MS = 7_500;
+const PHOTO_VISION_MAX_TOKENS = 320;
+const PHOTO_VISION_MAX_OCR_CHARS = 800;
+const EXIF_POI_ENRICH_TIMEOUT_MS = 1_800;
 const MIN_IMAGE_BASE64_LEN = 100;
 const MAX_IMAGE_BASE64_LEN = 2_800_000;
+const MAX_VOICE_ROUTE_CHARS = 400;
+const MAX_VOICE_ROUTE_MEMORIES = 20;
+const MAX_ENRICH_VOICE_CHARS = 500;
+const MAX_ENRICH_OCR_CHARS = 2_000;
+const MAX_RECENT_MEMORY_HINTS = 6;
+const MAX_CARD_TITLE_CHARS = 24;
+const MAX_FALLBACK_TITLE_CHARS = 18;
+const MAX_MOTIVATION_TAG_CHARS = 10;
+const MAX_IMPLICIT_TAGS = 5;
 
 let cachedOpenRouterClient: { apiKey: string; client: OpenRouter } | null = null;
 
@@ -128,6 +166,35 @@ function getOpenRouterClient(): OpenRouter {
     };
   }
   return cachedOpenRouterClient.client;
+}
+
+function normalizeVisionMimeType(candidate?: string): "image/jpeg" | "image/png" | "image/webp" {
+  if (candidate === "image/png") return "image/png";
+  if (candidate === "image/webp") return "image/webp";
+  return "image/jpeg";
+}
+
+async function resolveExifLandmarkFast(
+  coords: { latitude: number; longitude: number },
+  resolvePoiImpl: (coords: { latitude: number; longitude: number }) => Promise<ResolvedPoiResult>
+): Promise<string | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const poi = await Promise.race([
+      resolvePoiImpl(coords),
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), EXIF_POI_ENRICH_TIMEOUT_MS);
+      }),
+    ]);
+    if (!poi || poi.source === "fallback" || !poi.poiName) {
+      return undefined;
+    }
+    return poi.poiName;
+  } catch {
+    return undefined;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
 
 export async function extractStructuredMemoryFree(
@@ -147,7 +214,7 @@ export async function extractStructuredMemoryFree(
   const userMessage = [
     input.capturedDateIso ? `截图保存日期(仅作参考，不可当作有效期): ${input.capturedDateIso}` : "",
     `用户备注: ${userNote || "(无)"}`,
-    `截图 OCR 原文:\n"""\n${ocrText.slice(0, 6000)}\n"""`,
+    `截图 OCR 原文:\n"""\n${ocrText.slice(0, FREE_EXTRACT_MAX_OCR_CHARS)}\n"""`,
   ]
     .filter(Boolean)
     .join("\n\n");
@@ -209,25 +276,46 @@ export async function extractStructuredMemoryFree(
 }
 
 export async function analyzePhotoVisionFree(
-  input: PhotoVisionInput
+  input: PhotoVisionInput,
+  deps: AiExecutionDeps = {}
 ): Promise<PhotoVisionResult> {
   const b64 = (input.imageBase64 ?? "").trim();
-  if (b64.length < MIN_IMAGE_BASE64_LEN || b64.length > MAX_IMAGE_BASE64_LEN) {
+  const headerInfo = inspectBase64ImageHeader(b64);
+  if (
+    headerInfo.base64PayloadLength < MIN_IMAGE_BASE64_LEN ||
+    headerInfo.base64PayloadLength > MAX_IMAGE_BASE64_LEN
+  ) {
     throw new AppError(400, "INVALID_IMAGE_BASE64_SIZE");
   }
-  const mime =
-    input.mimeType === "image/png"
-      ? "image/png"
-      : input.mimeType === "image/webp"
-        ? "image/webp"
-        : "image/jpeg";
+
+  const detectedMime =
+    headerInfo.metadata.mimeType === "image/png" ||
+    headerInfo.metadata.mimeType === "image/webp" ||
+    headerInfo.metadata.mimeType === "image/jpeg"
+      ? headerInfo.metadata.mimeType
+      : undefined;
+  const mime = normalizeVisionMimeType(
+    detectedMime ?? headerInfo.declaredMimeType ?? input.mimeType
+  );
   const dataUri = b64.startsWith("data:") ? b64 : `data:${mime};base64,${b64}`;
 
+  // Auto-enrich missing timestamp and landmark from bounded EXIF header inspection
+  const effectiveTakenLabel =
+    input.photoTakenLabel?.trim() || headerInfo.metadata.capturedAtLabel;
+  let effectiveLocationName = input.locationName?.trim() || undefined;
+  if (!effectiveLocationName && headerInfo.metadata.gps) {
+    const resolvePoiFn = deps.resolvePoi ?? ((coords) => resolveScenicPoi(coords));
+    effectiveLocationName = await resolveExifLandmarkFast(
+      headerInfo.metadata.gps,
+      resolvePoiFn
+    );
+  }
+
   const contextLines = [
-    input.locationName ? `照片拍摄地点/地标: ${input.locationName}` : "",
-    input.photoTakenLabel ? `照片拍摄时间: ${input.photoTakenLabel}` : "",
+    effectiveLocationName ? `照片拍摄地点/地标: ${effectiveLocationName}` : "",
+    effectiveTakenLabel ? `照片拍摄时间: ${effectiveTakenLabel}` : "",
     input.userNote ? `用户口述备注: ${input.userNote}` : "",
-    input.ocrText ? `端侧 OCR 识别文字: ${input.ocrText.slice(0, 800)}` : "",
+    input.ocrText ? `端侧 OCR 识别文字: ${input.ocrText.slice(0, PHOTO_VISION_MAX_OCR_CHARS)}` : "",
     PHOTO_VISION_PROMPT,
   ]
     .filter(Boolean)
@@ -244,31 +332,36 @@ export async function analyzePhotoVisionFree(
       },
     ],
     timeoutMs: PHOTO_VISION_TIMEOUT_MS,
-    maxTokens: 320,
+    maxTokens: PHOTO_VISION_MAX_TOKENS,
     titleHeader: "Memora AWS Vision",
     includeTextExtraBody: false,
+    providers: deps.providers,
+    fetchImpl: deps.fetchImpl,
   });
 
   if (!result) {
     throw new AppError(503, "ALL_VISION_PROVIDERS_UNAVAILABLE");
   }
 
-  return normalizePhotoVisionResult(result.parsed, input.locationName, result.model);
+  return normalizePhotoVisionResult(result.parsed, effectiveLocationName, result.model);
 }
 
-export async function routeVoiceIntentFree(input: {
-  voiceText: string;
-  memories?: Array<{
-    memoryId: string;
-    title: string;
-    userNote?: string;
-    category?: string;
-    locationName?: string;
-    capturedAt?: string;
-    urgencyBadge?: string;
-  }>;
-}): Promise<VoiceRouteResult> {
-  const voiceText = (input.voiceText ?? "").trim().slice(0, 400);
+export async function routeVoiceIntentFree(
+  input: {
+    voiceText: string;
+    memories?: Array<{
+      memoryId: string;
+      title: string;
+      userNote?: string;
+      category?: string;
+      locationName?: string;
+      capturedAt?: string;
+      urgencyBadge?: string;
+    }>;
+  },
+  deps: AiExecutionDeps = {}
+): Promise<VoiceRouteResult> {
+  const voiceText = (input.voiceText ?? "").trim().slice(0, MAX_VOICE_ROUTE_CHARS);
   if (!voiceText) {
     return {
       intent: "save",
@@ -280,7 +373,9 @@ export async function routeVoiceIntentFree(input: {
     };
   }
 
-  const memoriesSlice = Array.isArray(input.memories) ? input.memories.slice(0, 20) : [];
+  const memoriesSlice = Array.isArray(input.memories)
+    ? input.memories.slice(0, MAX_VOICE_ROUTE_MEMORIES)
+    : [];
   const validMemoryIds = new Set(memoriesSlice.map((m) => m.memoryId));
   const memList =
     memoriesSlice.length > 0
@@ -299,9 +394,11 @@ export async function routeVoiceIntentFree(input: {
       { role: "user", content: userMessage },
     ],
     timeoutMs: FAST_TEXT_TIMEOUT_MS,
-    maxTokens: 300,
+    maxTokens: FAST_TEXT_MAX_TOKENS,
     titleHeader: "Memora AWS",
     includeTextExtraBody: true,
+    providers: deps.providers,
+    fetchImpl: deps.fetchImpl,
   });
 
   if (llmRes) {
@@ -315,15 +412,20 @@ export async function routeVoiceIntentFree(input: {
 }
 
 export async function enrichMotivationFree(
-  input: MotivationEnrichInput
+  input: MotivationEnrichInput,
+  deps: AiExecutionDeps = {}
 ): Promise<MotivationEnrichResult> {
-  const voiceText = (input.voiceText ?? "").trim().slice(0, 500);
-  const ocrText = (input.ocrText ?? "").trim().slice(0, 2000);
+  const voiceText = (input.voiceText ?? "").trim().slice(0, MAX_ENRICH_VOICE_CHARS);
+  const ocrText = (input.ocrText ?? "").trim().slice(0, MAX_ENRICH_OCR_CHARS);
   if (!voiceText && !ocrText) {
     throw new AppError(400, "EMPTY_VOICE_AND_OCR");
   }
 
-  const recentSlice = Array.isArray(input.recentMemories) ? input.recentMemories.slice(0, 6) : [];
+  const findCoverFn = deps.findCoverImage ?? ((zh, en, cat) => findWebCoverImage(zh, en, cat));
+
+  const recentSlice = Array.isArray(input.recentMemories)
+    ? input.recentMemories.slice(0, MAX_RECENT_MEMORY_HINTS)
+    : [];
   const validRecentIds = new Set(recentSlice.map((m) => m.memoryId));
   const recentSummary =
     recentSlice.length > 0
@@ -355,13 +457,15 @@ export async function enrichMotivationFree(
       { role: "user", content: userMessage },
     ],
     timeoutMs: FAST_TEXT_TIMEOUT_MS,
-    maxTokens: 300,
+    maxTokens: FAST_TEXT_MAX_TOKENS,
     titleHeader: "Memora AWS",
     includeTextExtraBody: true,
+    providers: deps.providers,
+    fetchImpl: deps.fetchImpl,
   });
   const preImagePromise =
     !input.hasLocalPhoto && !refersToRecent
-      ? findWebCoverImage(preEntity.queryZh, "", preEntity.category)
+      ? findCoverFn(preEntity.queryZh, "", preEntity.category)
       : Promise.resolve(null);
 
   const [llmRes, preCover] = await Promise.all([llmPromise, preImagePromise]);
@@ -370,25 +474,26 @@ export async function enrichMotivationFree(
 
   const titleVal = parsed ? asNullableNonEmptyString(parsed.title) : null;
   const title = titleVal
-    ? titleVal.slice(0, 24)
+    ? titleVal.slice(0, MAX_CARD_TITLE_CHARS)
     : preEntity.queryZh.length >= 2
       ? `${preEntity.queryZh} · 待打卡`
-      : (voiceText || ocrText).slice(0, 18);
+      : (voiceText || ocrText).slice(0, MAX_FALLBACK_TITLE_CHARS);
+
+  const category = normalizeMemoryCategory(
+    parsed ? asNullableNonEmptyString(parsed.category) : null,
+    preEntity.category
+  );
 
   const tagVal = parsed ? asNullableNonEmptyString(parsed.motivationTag) : null;
   const motivationTag = tagVal
-    ? tagVal.slice(0, 10)
-    : preEntity.category === "dining"
-      ? "想吃探店"
-      : "随手记事";
+    ? tagVal.slice(0, MAX_MOTIVATION_TAG_CHARS)
+    : getCategoryDefaultMotivationTag(category);
 
   const motivationSummary =
     (parsed ? asNullableNonEmptyString(parsed.motivationSummary) : null) ?? (voiceText || title);
   const entityName =
     (parsed ? asNullableNonEmptyString(parsed.entityName) : null) ??
     (preEntity.queryZh.length >= 2 ? preEntity.queryZh : null);
-  const category =
-    (parsed ? asNullableNonEmptyString(parsed.category) : null) ?? preEntity.category;
 
   const rawMatchedRecentId = parsed ? asNullableNonEmptyString(parsed.matchedRecentMemoryId) : null;
   const matchedRecentMemoryId =
@@ -397,7 +502,7 @@ export async function enrichMotivationFree(
   const merchantOrPlace =
     (parsed ? asNullableNonEmptyString(parsed.merchantOrPlace) : null) ?? entityName;
   const suggestedRemindHint = parsed ? asNullableNonEmptyString(parsed.suggestedRemindHint) : null;
-  const implicitTags = parsed ? asStringList(parsed.implicitTags, 5) : [];
+  const implicitTags = parsed ? asStringList(parsed.implicitTags, MAX_IMPLICIT_TAGS) : [];
 
   let finalCover = preCover;
   if (!finalCover && !input.hasLocalPhoto && !matchedRecentMemoryId) {
@@ -406,7 +511,7 @@ export async function enrichMotivationFree(
       entityName ??
       preEntity.queryZh;
     const queryEn = (parsed ? asNullableNonEmptyString(parsed.imageSearchQueryEn) : null) ?? "";
-    finalCover = await findWebCoverImage(queryZh, queryEn, category);
+    finalCover = await findCoverFn(queryZh, queryEn, category);
   }
 
   return {

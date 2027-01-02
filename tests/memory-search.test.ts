@@ -4,6 +4,7 @@ import {
   computeFrecencyScore,
   extractExcerpt,
   findHighlightSpans,
+  foldSearchText,
   foldTextWithOffsets,
   matchPinyin,
   mergeLexicalAndSemantic,
@@ -42,6 +43,16 @@ describe("OCR-space-tolerant folding and highlight offsets", () => {
     const spans = findHighlightSpans(raw, "烧肉");
     assert.equal(spans.length, 1);
     assert.equal(raw.slice(spans[0].start, spans[0].end), "烧 肉");
+
+    // Fast zero-offset folder must produce identical output to foldTextWithOffsets
+    for (const sample of [
+      raw,
+      "  西 湖   B2-086  车 位  ",
+      "Hello   WORLD\u3000测 试",
+      "",
+    ]) {
+      assert.equal(foldSearchText(sample), foldTextWithOffsets(sample).folded);
+    }
   });
 
   it("extracts centered excerpt with relative highlight spans", () => {
@@ -271,5 +282,26 @@ describe("Int8VectorIndex quantized pre-filter and multimodal blending", () => {
       blended.reduce((acc, v) => acc + v * v, 0)
     );
     assert.ok(Math.abs(norm - 1) < 1e-5);
+
+    // Bounded top-K min-heap prefilter selects exact best vectors when entries >> prefilterLimit
+    const largeIdx = new Int8VectorIndex();
+    for (let i = 0; i < 40; i++) {
+      const angle = (i / 40) * (Math.PI / 3);
+      largeIdx.upsert(
+        `vec_${i}`,
+        [Math.cos(angle), Math.sin(angle), 0, 0, 0, 0, 0, 0],
+        { spaceId: "s1", category: "dining", lifecycle: "active" }
+      );
+    }
+    const topPrefiltered = largeIdx.search([1, 0, 0, 0, 0, 0, 0, 0], {
+      prefilterLimit: 5,
+      topK: 3,
+      minScore: 0.7,
+      relativeCutoff: 0.5,
+    });
+    assert.deepEqual(
+      topPrefiltered.map((h) => h.id),
+      ["vec_0", "vec_1", "vec_2"]
+    );
   });
 });

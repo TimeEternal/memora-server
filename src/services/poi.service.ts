@@ -1,15 +1,15 @@
-import { fetchJsonWithTimeout, MEMORA_BOT_UA } from "../utils/http.js";
+import { fetchJsonWithTimeout, MEMORA_BOT_UA, type FetchLike } from "../utils/http.js";
+import { LruTtlCache, type LruCacheStats } from "../utils/lru-cache.js";
 
 /**
  * High-Accuracy Scenic Spot & Landmark POI Resolver (Zero API Key).
  *
  * Strategy:
  * 1. Validate coordinates (reject NaN, out-of-range, Null Island 0,0) and strip numeric codes like "0571".
- * 2. Primary Landmark Source: Chinese Wikipedia Geosearch API (zh.wikipedia.org/w/api.php)
- *    - Returns iconic scenic spots, temples, museums, towers, parks, historic sites in ~250ms
- *    - Naturally excludes random elementary schools, alleys, and raw street numbers
- *    - Converts Traditional Chinese Wikipedia titles to Simplified Chinese via variant=zh-cn
- * 3. Secondary Fallback: Nominatim Reverse (filtered strictly against schools/streets/hutongs/alleys).
+ * 2. Warm-Lambda bounded LRU+TTL cache (~11m 4-decimal coordinate grid) with singleflight coalescing.
+ * 3. Pluggable landmark & reverse-geocoding provider adapters:
+ *    - Primary Landmark Source: Chinese Wikipedia Geosearch API (zh.wikipedia.org/w/api.php, variant=zh-cn)
+ *    - Secondary Reverse Geocoder: Nominatim Reverse (filtered strictly against schools/streets/hutongs/alleys).
  */
 
 export type PoiCategory =
@@ -22,6 +22,8 @@ export type PoiCategory =
   | "parking"
   | "campus"
   | "street";
+
+export type PoiSource = "wikipedia_geo" | "nominatim" | "fallback" | (string & {});
 
 export interface PoiCandidate {
   name: string;
@@ -37,7 +39,7 @@ export interface ResolvedPoiResult {
   streetAddress: string;
   isLandmark: boolean;
   nearbyCandidates: PoiCandidate[];
-  source: "wikipedia_geo" | "nominatim" | "fallback";
+  source: PoiSource;
 }
 
 export interface WikiGeoItem {
@@ -52,8 +54,52 @@ export interface NominatimReversePayload {
   address?: Record<string, string>;
 }
 
+export interface ReverseGeocodeInfo {
+  name: string;
+  district: string;
+  fullAddress: string;
+}
+
+export interface LandmarkProvider {
+  readonly sourceId: PoiSource;
+  searchLandmarks(lat: number, lng: number, fetchImpl: FetchLike): Promise<PoiCandidate[]>;
+}
+
+export interface ReverseGeocodeProvider {
+  readonly sourceId: PoiSource;
+  reverseGeocode(lat: number, lng: number, fetchImpl: FetchLike): Promise<ReverseGeocodeInfo | null>;
+}
+
+export interface PoiLookupOptions {
+  fetchImpl?: FetchLike;
+  cache?: LruTtlCache<string, ResolvedPoiResult> | null;
+  landmarkProvider?: LandmarkProvider;
+  reverseProvider?: ReverseGeocodeProvider;
+}
+
 const WIKI_GEO_TIMEOUT_MS = 3200;
+const WIKI_GEO_RADIUS_METERS = 900;
+const WIKI_GEO_CANDIDATE_LIMIT = 10;
 const NOMINATIM_TIMEOUT_MS = 2800;
+const NULL_ISLAND_EPSILON_DEG = 0.0001;
+const POI_CACHE_MAX_ENTRIES = 512;
+const POI_CACHE_TTL_MS = 30 * 60_000; // 30 minutes across warm Lambda invocations
+const DEFAULT_LANDMARK_DIST_METERS = 300;
+const MAX_RANKED_CANDIDATES = 5;
+const MAX_NEARBY_CANDIDATES = 4;
+
+const sharedPoiCache = new LruTtlCache<string, ResolvedPoiResult>({
+  maxEntries: POI_CACHE_MAX_ENTRIES,
+  defaultTtlMs: POI_CACHE_TTL_MS,
+});
+
+export function clearPoiResolverCache(): void {
+  sharedPoiCache.clear();
+}
+
+export function getPoiResolverCacheStats(): LruCacheStats {
+  return sharedPoiCache.stats();
+}
 
 export function cleanStreetAddress(raw: string): string {
   const s = raw.trim().replace(/^中国/, "");
@@ -116,7 +162,9 @@ export function rankWikipediaCandidates(items: WikiGeoItem[]): PoiCandidate[] {
     }
     seen.add(rawTitle);
     const dist = Math.round(
-      typeof item.dist === "number" && Number.isFinite(item.dist) ? item.dist : 300
+      typeof item.dist === "number" && Number.isFinite(item.dist)
+        ? item.dist
+        : DEFAULT_LANDMARK_DIST_METERS
     );
     const cls = inferPoiCategoryFromName(rawTitle);
     const proximityScore = Math.max(0, 60 - dist / 14);
@@ -129,12 +177,12 @@ export function rankWikipediaCandidates(items: WikiGeoItem[]): PoiCandidate[] {
     });
   }
 
-  return results.sort((a, b) => b.score - a.score).slice(0, 5);
+  return results.sort((a, b) => b.score - a.score).slice(0, MAX_RANKED_CANDIDATES);
 }
 
 export function parseNominatimReverse(
   data: NominatimReversePayload | null
-): { name: string; district: string; fullAddress: string } | null {
+): ReverseGeocodeInfo | null {
   if (!data) return null;
   const addr = data.address ?? {};
   const landmark =
@@ -159,36 +207,58 @@ export function parseNominatimReverse(
   };
 }
 
-async function queryWikipediaGeosearch(lat: number, lng: number): Promise<PoiCandidate[]> {
-  // variant=zh-cn converts Traditional titles into Simplified Chinese
-  const url =
-    `https://zh.wikipedia.org/w/api.php?action=query&list=geosearch&gscoord=${lat}|${lng}&gsradius=900&gslimit=10&variant=zh-cn&format=json`;
-  const data = await fetchJsonWithTimeout<{ query?: { geosearch?: WikiGeoItem[] } }>(
-    url,
-    WIKI_GEO_TIMEOUT_MS
-  );
-  return rankWikipediaCandidates(data?.query?.geosearch ?? []);
-}
+export const wikipediaLandmarkProvider: LandmarkProvider = {
+  sourceId: "wikipedia_geo",
+  async searchLandmarks(lat: number, lng: number, fetchImpl: FetchLike): Promise<PoiCandidate[]> {
+    const url =
+      `https://zh.wikipedia.org/w/api.php?action=query&list=geosearch&gscoord=${lat}|${lng}&gsradius=${WIKI_GEO_RADIUS_METERS}&gslimit=${WIKI_GEO_CANDIDATE_LIMIT}&variant=zh-cn&format=json`;
+    const data = await fetchJsonWithTimeout<{ query?: { geosearch?: WikiGeoItem[] } }>(
+      url,
+      WIKI_GEO_TIMEOUT_MS,
+      { "User-Agent": MEMORA_BOT_UA, Accept: "application/json" },
+      fetchImpl
+    );
+    return rankWikipediaCandidates(data?.query?.geosearch ?? []);
+  },
+};
 
-async function queryNominatimReverse(
+export const nominatimReverseProvider: ReverseGeocodeProvider = {
+  sourceId: "nominatim",
+  async reverseGeocode(
+    lat: number,
+    lng: number,
+    fetchImpl: FetchLike
+  ): Promise<ReverseGeocodeInfo | null> {
+    const url = `https://nominatim.openstreetmap.org/reverse?lat=${lat}&lon=${lng}&format=jsonv2&zoom=17&accept-language=zh-CN`;
+    const data = await fetchJsonWithTimeout<NominatimReversePayload>(
+      url,
+      NOMINATIM_TIMEOUT_MS,
+      { "User-Agent": MEMORA_BOT_UA, Accept: "application/json" },
+      fetchImpl
+    );
+    return parseNominatimReverse(data);
+  },
+};
+
+function buildPoiGridCacheKey(
   lat: number,
-  lng: number
-): Promise<{ name: string; district: string; fullAddress: string } | null> {
-  const url = `https://nominatim.openstreetmap.org/reverse?lat=${lat}&lon=${lng}&format=jsonv2&zoom=17&accept-language=zh-CN`;
-  const data = await fetchJsonWithTimeout<NominatimReversePayload>(
-    url,
-    NOMINATIM_TIMEOUT_MS,
-    { "User-Agent": MEMORA_BOT_UA }
-  );
-  return parseNominatimReverse(data);
+  lng: number,
+  fallbackStreet: string,
+  fallbackDistrict: string
+): string {
+  // 4 decimal places (~11m resolution) groups burst photos taken at the same scenic spot
+  return `${lat.toFixed(4)},${lng.toFixed(4)}|${fallbackStreet}|${fallbackDistrict}`;
 }
 
-export async function resolveScenicPoi(input: {
-  latitude: number;
-  longitude: number;
-  rawAddress?: string;
-  rawDistrict?: string;
-}): Promise<ResolvedPoiResult> {
+export async function resolveScenicPoi(
+  input: {
+    latitude: number;
+    longitude: number;
+    rawAddress?: string;
+    rawDistrict?: string;
+  },
+  options: PoiLookupOptions = {}
+): Promise<ResolvedPoiResult> {
   const { latitude, longitude } = input;
   const fallbackStreet = cleanStreetAddress(input.rawAddress ?? "");
   const fallbackDistrict = cleanStreetAddress(input.rawDistrict ?? "");
@@ -199,7 +269,8 @@ export async function resolveScenicPoi(input: {
     !Number.isFinite(longitude) ||
     Math.abs(latitude) > 90 ||
     Math.abs(longitude) > 180 ||
-    (Math.abs(latitude) < 0.0001 && Math.abs(longitude) < 0.0001)
+    (Math.abs(latitude) < NULL_ISLAND_EPSILON_DEG &&
+      Math.abs(longitude) < NULL_ISLAND_EPSILON_DEG)
   ) {
     return {
       poiName: fallbackStreet || "未知位置",
@@ -212,54 +283,80 @@ export async function resolveScenicPoi(input: {
     };
   }
 
-  // Run zh.wikipedia geosearch and Nominatim reverse in parallel
-  const [wikiCandidates, nomResult] = await Promise.all([
-    queryWikipediaGeosearch(latitude, longitude),
-    queryNominatimReverse(latitude, longitude),
-  ]);
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const landmarkProvider = options.landmarkProvider ?? wikipediaLandmarkProvider;
+  const reverseProvider = options.reverseProvider ?? nominatimReverseProvider;
+  const usesCustomProviders =
+    options.fetchImpl !== undefined ||
+    options.landmarkProvider !== undefined ||
+    options.reverseProvider !== undefined;
+  const activeCache =
+    options.cache !== undefined ? options.cache : usesCustomProviders ? null : sharedPoiCache;
 
-  const streetAddress = fallbackStreet || cleanStreetAddress(nomResult?.fullAddress ?? "");
-  const district = fallbackDistrict || cleanStreetAddress(nomResult?.district ?? "") || "照片定位";
+  const executeLookup = async (): Promise<ResolvedPoiResult> => {
+    // Run primary landmark geosearch and reverse geocoder concurrently
+    const [landmarkCandidates, reverseResult] = await Promise.all([
+      landmarkProvider.searchLandmarks(latitude, longitude, fetchImpl),
+      reverseProvider.reverseGeocode(latitude, longitude, fetchImpl),
+    ]);
 
-  if (wikiCandidates.length > 0) {
-    const top = wikiCandidates[0];
+    const streetAddress = fallbackStreet || cleanStreetAddress(reverseResult?.fullAddress ?? "");
+    const district =
+      fallbackDistrict || cleanStreetAddress(reverseResult?.district ?? "") || "照片定位";
+
+    if (landmarkCandidates.length > 0) {
+      const top = landmarkCandidates[0];
+      return {
+        poiName: top.name,
+        poiCategory: top.category,
+        businessDistrict:
+          top.category === "scenic" || top.category === "park" ? top.name : district,
+        streetAddress,
+        isLandmark: true,
+        nearbyCandidates: landmarkCandidates.slice(0, MAX_NEARBY_CANDIDATES),
+        source: landmarkProvider.sourceId,
+      };
+    }
+
+    if (
+      reverseResult &&
+      reverseResult.name.length >= 2 &&
+      !isNonLandmarkNoise(reverseResult.name)
+    ) {
+      const inferred = inferPoiCategoryFromName(reverseResult.name);
+      return {
+        poiName: reverseResult.name,
+        poiCategory: inferred.category,
+        businessDistrict: district,
+        streetAddress,
+        isLandmark: true,
+        nearbyCandidates: [
+          {
+            name: reverseResult.name,
+            category: inferred.category,
+            distanceMeters: 0,
+            score: 80,
+          },
+        ],
+        source: reverseProvider.sourceId,
+      };
+    }
+
     return {
-      poiName: top.name,
-      poiCategory: top.category,
-      businessDistrict: top.category === "scenic" || top.category === "park" ? top.name : district,
-      streetAddress,
-      isLandmark: true,
-      nearbyCandidates: wikiCandidates.slice(0, 4),
-      source: "wikipedia_geo",
-    };
-  }
-
-  if (nomResult && nomResult.name.length >= 2 && !isNonLandmarkNoise(nomResult.name)) {
-    return {
-      poiName: nomResult.name,
-      poiCategory: "scenic",
+      poiName: streetAddress || `${latitude.toFixed(4)}°, ${longitude.toFixed(4)}°`,
+      poiCategory: "street",
       businessDistrict: district,
       streetAddress,
-      isLandmark: true,
-      nearbyCandidates: [
-        {
-          name: nomResult.name,
-          category: "scenic",
-          distanceMeters: 0,
-          score: 80,
-        },
-      ],
-      source: "nominatim",
+      isLandmark: false,
+      nearbyCandidates: [],
+      source: "fallback",
     };
+  };
+
+  if (!activeCache) {
+    return executeLookup();
   }
 
-  return {
-    poiName: streetAddress || `${latitude.toFixed(4)}°, ${longitude.toFixed(4)}°`,
-    poiCategory: "street",
-    businessDistrict: district,
-    streetAddress,
-    isLandmark: false,
-    nearbyCandidates: [],
-    source: "fallback",
-  };
+  const cacheKey = buildPoiGridCacheKey(latitude, longitude, fallbackStreet, fallbackDistrict);
+  return activeCache.getOrLoad(cacheKey, executeLookup);
 }

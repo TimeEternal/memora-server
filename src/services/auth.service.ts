@@ -1,7 +1,8 @@
 import crypto from "node:crypto";
 import { env } from "../config/env.js";
 import { AppError } from "../utils/errors.js";
-import { fetchWithTimeout } from "../utils/http.js";
+import { fetchWithTimeout, type FetchLike } from "../utils/http.js";
+import { LruTtlCache } from "../utils/lru-cache.js";
 import { isPlainObject } from "../utils/validation.js";
 
 export interface JwtPayload {
@@ -19,6 +20,10 @@ export interface TokenPairResponse {
   refreshExpiresIn: number;
 }
 
+export interface HuaweiExchangeOptions {
+  fetchImpl?: FetchLike;
+}
+
 interface OtpChallenge {
   codeHash: string;
   expiresAt: number;
@@ -28,14 +33,37 @@ interface OtpChallenge {
 
 const ACCESS_TOKEN_TTL_SECONDS = 30 * 60; // 30 minutes
 const REFRESH_TOKEN_TTL_SECONDS = 30 * 24 * 60 * 60; // 30 days
+const ACCESS_VERIFY_CACHE_MAX_TTL_MS = 60_000;
+const ACCESS_VERIFY_CACHE_MAX_ENTRIES = 512;
 const OTP_COOLDOWN_MS = 60_000;
+const OTP_COOLDOWN_SECONDS = 60;
 const OTP_TTL_MS = 5 * 60_000;
 const OTP_MAX_ATTEMPTS = 5;
+const MAX_OTP_STORE_ENTRIES = 2_000;
+const MAX_REVOKED_REFRESH_ENTRIES = 5_000;
 const HUAWEI_OAUTH_TIMEOUT_MS = 8_000;
 
-// Prototype in-memory OTP & refresh revocation stores (replace with Redis/DynamoDB/DB in production)
+// Precomputed static HS256 JWT header in base64url (avoids JSON.stringify + Buffer alloc per sign)
+const JWT_HS256_HEADER_B64 = Buffer.from(
+  JSON.stringify({ alg: "HS256", typ: "JWT" }),
+  "utf8"
+).toString("base64url");
+
+// Bounded in-memory OTP, refresh revocation, and warm-Lambda access-token verification caches
 const otpStore = new Map<string, OtpChallenge>();
 const revokedRefreshJti = new Map<string, number>(); // jti -> expSeconds
+const verifiedAccessTokenCache = new LruTtlCache<string, JwtPayload>({
+  maxEntries: ACCESS_VERIFY_CACHE_MAX_ENTRIES,
+  defaultTtlMs: ACCESS_VERIFY_CACHE_MAX_TTL_MS,
+});
+
+function enforceMapCapacity<K, V>(map: Map<K, V>, maxEntries: number): void {
+  while (map.size > maxEntries) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey === undefined) break;
+    map.delete(oldestKey);
+  }
+}
 
 function pruneExpiredAuthState(nowMs: number): void {
   for (const [phone, challenge] of otpStore.entries()) {
@@ -52,23 +80,23 @@ function pruneExpiredAuthState(nowMs: number): void {
 }
 
 function base64UrlEncode(input: Buffer | string): string {
-  return Buffer.from(input)
-    .toString("base64")
-    .replace(/=/g, "")
-    .replace(/\+/g, "-")
-    .replace(/\//g, "_");
+  return Buffer.isBuffer(input)
+    ? input.toString("base64url")
+    : Buffer.from(input, "utf8").toString("base64url");
 }
 
 function base64UrlDecode(input: string): string {
-  const pad = (4 - (input.length % 4)) % 4;
-  const normalized = (input + "=".repeat(pad)).replace(/-/g, "+").replace(/_/g, "/");
-  return Buffer.from(normalized, "base64").toString("utf8");
+  return Buffer.from(input, "base64url").toString("utf8");
 }
 
 function timingSafeEqualUtf8(a: string, b: string): boolean {
   const bufA = Buffer.from(a, "utf8");
   const bufB = Buffer.from(b, "utf8");
   return bufA.length === bufB.length && crypto.timingSafeEqual(bufA, bufB);
+}
+
+export function clearAuthCaches(): void {
+  verifiedAccessTokenCache.clear();
 }
 
 export function signToken(
@@ -78,7 +106,6 @@ export function signToken(
   const now = Math.floor(Date.now() / 1000);
   const expiresIn = typ === "access" ? ACCESS_TOKEN_TTL_SECONDS : REFRESH_TOKEN_TTL_SECONDS;
   const jti = crypto.randomUUID();
-  const header = base64UrlEncode(JSON.stringify({ alg: "HS256", typ: "JWT" }));
   const payload: JwtPayload = {
     sub: userId,
     typ,
@@ -89,9 +116,9 @@ export function signToken(
   const body = base64UrlEncode(JSON.stringify(payload));
   const sig = crypto
     .createHmac("sha256", env.jwtSecret)
-    .update(`${header}.${body}`)
-    .digest();
-  return { token: `${header}.${body}.${base64UrlEncode(sig)}`, jti, expiresIn };
+    .update(`${JWT_HS256_HEADER_B64}.${body}`)
+    .digest("base64url");
+  return { token: `${JWT_HS256_HEADER_B64}.${body}.${sig}`, jti, expiresIn };
 }
 
 export function issueTokenPair(userId: string): TokenPairResponse {
@@ -106,15 +133,39 @@ export function issueTokenPair(userId: string): TokenPairResponse {
 }
 
 export function verifyToken(token: string, expectedType: "access" | "refresh"): JwtPayload {
-  const parts = token.split(".");
-  if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) {
+  const nowMs = Date.now();
+  const nowSec = Math.floor(nowMs / 1000);
+
+  if (expectedType === "access") {
+    const cacheKey = `${env.jwtSecret}::${token}`;
+    const cached = verifiedAccessTokenCache.get(cacheKey);
+    if (cached) {
+      if (cached.exp < nowSec) {
+        verifiedAccessTokenCache.delete(cacheKey);
+        throw new AppError(401, "TOKEN_EXPIRED");
+      }
+      return cached;
+    }
+  }
+
+  const firstDot = token.indexOf(".");
+  const secondDot = firstDot > 0 ? token.indexOf(".", firstDot + 1) : -1;
+  if (
+    firstDot <= 0 ||
+    secondDot <= firstDot + 1 ||
+    secondDot >= token.length - 1 ||
+    token.indexOf(".", secondDot + 1) !== -1
+  ) {
     throw new AppError(401, "INVALID_TOKEN_FORMAT");
   }
 
-  const [header, body, sig] = parts;
-  const expectedSig = base64UrlEncode(
-    crypto.createHmac("sha256", env.jwtSecret).update(`${header}.${body}`).digest()
-  );
+  const header = token.slice(0, firstDot);
+  const body = token.slice(firstDot + 1, secondDot);
+  const sig = token.slice(secondDot + 1);
+  const expectedSig = crypto
+    .createHmac("sha256", env.jwtSecret)
+    .update(`${header}.${body}`)
+    .digest("base64url");
 
   if (!timingSafeEqualUtf8(sig, expectedSig)) {
     throw new AppError(401, "INVALID_TOKEN_SIGNATURE");
@@ -146,28 +197,42 @@ export function verifyToken(token: string, expectedType: "access" | "refresh"): 
   if (payload.typ !== expectedType) {
     throw new AppError(401, "WRONG_TOKEN_TYPE");
   }
-  if (payload.exp < Math.floor(Date.now() / 1000)) {
+  if (payload.exp < nowSec) {
     throw new AppError(401, "TOKEN_EXPIRED");
   }
   if (expectedType === "refresh" && revokedRefreshJti.has(payload.jti)) {
     throw new AppError(401, "TOKEN_REVOKED");
   }
+
+  if (expectedType === "access") {
+    const remainingMs = (payload.exp - nowSec) * 1000;
+    const ttlMs = Math.min(ACCESS_VERIFY_CACHE_MAX_TTL_MS, Math.max(0, remainingMs));
+    if (ttlMs > 0) {
+      verifiedAccessTokenCache.set(`${env.jwtSecret}::${token}`, payload, ttlMs);
+    }
+  }
+
   return payload;
 }
 
 export function revokeRefreshToken(jti: string, expSeconds?: number): void {
-  const nowSec = Math.floor(Date.now() / 1000);
-  if (revokedRefreshJti.size > 1000) {
-    pruneExpiredAuthState(Date.now());
+  const nowMs = Date.now();
+  const nowSec = Math.floor(nowMs / 1000);
+  if (revokedRefreshJti.size >= MAX_REVOKED_REFRESH_ENTRIES) {
+    pruneExpiredAuthState(nowMs);
   }
   revokedRefreshJti.set(jti, expSeconds ?? nowSec + REFRESH_TOKEN_TTL_SECONDS);
+  enforceMapCapacity(revokedRefreshJti, MAX_REVOKED_REFRESH_ENTRIES);
 }
 
 /**
  * Exchange HarmonyOS Account Kit authorizationCode on the backend for stable Huawei unionId.
  * Never trust a client-supplied openId/unionId directly.
  */
-export async function exchangeHuaweiAuthCode(authorizationCode: string): Promise<{
+export async function exchangeHuaweiAuthCode(
+  authorizationCode: string,
+  options: HuaweiExchangeOptions = {}
+): Promise<{
   unionId: string;
   displayName?: string;
 }> {
@@ -204,7 +269,8 @@ export async function exchangeHuaweiAuthCode(authorizationCode: string): Promise
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
         body: params.toString(),
       },
-      HUAWEI_OAUTH_TIMEOUT_MS
+      HUAWEI_OAUTH_TIMEOUT_MS,
+      options.fetchImpl
     );
   } catch {
     throw new AppError(502, "HUAWEI_TOKEN_EXCHANGE_FAILED_TIMEOUT");
@@ -271,7 +337,7 @@ export function sendSmsOtp(phoneE164: string): { cooldownSeconds: number; devCod
   }
 
   const now = Date.now();
-  if (otpStore.size > 500) {
+  if (otpStore.size >= MAX_OTP_STORE_ENTRIES) {
     pruneExpiredAuthState(now);
   }
 
@@ -286,19 +352,21 @@ export function sendSmsOtp(phoneE164: string): { cooldownSeconds: number; devCod
     .update(`${normalized}:${code}`)
     .digest("hex");
 
+  otpStore.delete(normalized);
   otpStore.set(normalized, {
     codeHash,
     expiresAt: now + OTP_TTL_MS,
     attempts: 0,
     lastSentAt: now,
   });
+  enforceMapCapacity(otpStore, MAX_OTP_STORE_ENTRIES);
 
   if (env.smsPrototypeMode) {
-    return { cooldownSeconds: 60, devCode: code };
+    return { cooldownSeconds: OTP_COOLDOWN_SECONDS, devCode: code };
   }
 
   // Production: call domestic China SMS gateway for +86, AWS End User Messaging for international
-  return { cooldownSeconds: 60 };
+  return { cooldownSeconds: OTP_COOLDOWN_SECONDS };
 }
 
 export function verifySmsOtp(phoneE164: string, code: string): string {

@@ -1,4 +1,8 @@
 import crypto from "node:crypto";
+import {
+  STORE_DEFAULT_ACCESSIBLE_LIMIT,
+  STORE_MAX_ACCESSIBLE_LIMIT,
+} from "../config/constants.js";
 import type {
   AssetRecord,
   ContextRecommendationItem,
@@ -355,7 +359,10 @@ export class PrototypeStore implements MemoraStore {
       this.assertSpaceRole(options.spaceId, userId, ["owner", "editor", "viewer"]);
     }
 
-    const limit = Math.max(1, Math.min(500, options.limit ?? 300));
+    const limit = Math.max(
+      1,
+      Math.min(STORE_MAX_ACCESSIBLE_LIMIT, options.limit ?? STORE_DEFAULT_ACCESSIBLE_LIMIT)
+    );
     const memories: MemoryRecord[] = [];
     for (const mem of this.memories.values()) {
       if (mem.lifecycle === "deleted") continue;

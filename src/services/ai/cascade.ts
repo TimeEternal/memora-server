@@ -24,13 +24,24 @@ export interface CascadeEnvConfig {
   zhipuVisionModel: string;
 }
 
+export interface MultimodalTierSpec {
+  readonly rank: number;
+  readonly providerPrefix: string;
+  readonly url: string;
+  readonly resolveApiKey: (config: CascadeEnvConfig) => string;
+  readonly resolveModel: (config: CascadeEnvConfig) => string;
+  readonly resolveTextExtraBody?: (model: string) => Record<string, unknown> | undefined;
+}
+
 const MODELSCOPE_URL = "https://api-inference.modelscope.cn/v1/chat/completions";
 const OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions";
 const ZHIPU_URL = "https://open.bigmodel.cn/api/paas/v4/chat/completions";
+const DEFAULT_OPENROUTER_VISION_MODEL = "nvidia/nemotron-3.5-super-vl:free";
+const DEFAULT_CASCADE_TEMPERATURE = 0.15;
 
 /**
- * Unified Multimodal (Vision + Text) Cascade ordered strictly from highest benchmark quality
- * to fastest permanently-free reliability floor:
+ * Declarative 6-tier Multimodal (Vision + Text) Cascade strategy specs, ordered strictly
+ * from highest benchmark quality to fastest permanently-free reliability floor:
  *  #1 ModelScope Qwen/Qwen3.8-Flash-Next          (Top Chinese + fine-grained VL)
  *  #2 OpenRouter OPENROUTER_FREE_VISION_MODEL     (Default: nvidia/nemotron-3.5-super-vl:free)
  *  #3 OpenRouter google/gemma-4-31b-it:free        (Google Gemma 4 31B dense VL)
@@ -38,75 +49,82 @@ const ZHIPU_URL = "https://open.bigmodel.cn/api/paas/v4/chat/completions";
  *  #5 Zhipu glm-4.1v-thinking-flash                (Chinese thinking VL, ~1.9s)
  *  #6 Zhipu ZHIPU_VISION_MODEL                     (Default: glm-4v-flash, ~1.4s)
  */
+export const DEFAULT_MULTIMODAL_TIER_SPECS: readonly MultimodalTierSpec[] = [
+  {
+    rank: 1,
+    providerPrefix: "modelscope",
+    url: MODELSCOPE_URL,
+    resolveApiKey: (cfg) => cfg.modelScopeApiKey,
+    resolveModel: (cfg) => cfg.modelScopeModel,
+    resolveTextExtraBody: () => ({ enable_thinking: false }),
+  },
+  {
+    rank: 2,
+    providerPrefix: "openrouter",
+    url: OPENROUTER_URL,
+    resolveApiKey: (cfg) => cfg.openRouterApiKey,
+    resolveModel: (cfg) => cfg.openRouterFreeVisionModel || DEFAULT_OPENROUTER_VISION_MODEL,
+    resolveTextExtraBody: (model) =>
+      model.includes("nemotron") ? { reasoning: { effort: "none" } } : undefined,
+  },
+  {
+    rank: 3,
+    providerPrefix: "openrouter",
+    url: OPENROUTER_URL,
+    resolveApiKey: (cfg) => cfg.openRouterApiKey,
+    resolveModel: () => "google/gemma-4-31b-it:free",
+  },
+  {
+    rank: 4,
+    providerPrefix: "openrouter",
+    url: OPENROUTER_URL,
+    resolveApiKey: (cfg) => cfg.openRouterApiKey,
+    resolveModel: () => "google/gemma-4-26b-a4b-it:free",
+  },
+  {
+    rank: 5,
+    providerPrefix: "zhipu",
+    url: ZHIPU_URL,
+    resolveApiKey: (cfg) => cfg.zhipuApiKey,
+    resolveModel: () => "glm-4.1v-thinking-flash",
+  },
+  {
+    rank: 6,
+    providerPrefix: "zhipu",
+    url: ZHIPU_URL,
+    resolveApiKey: (cfg) => cfg.zhipuApiKey,
+    resolveModel: (cfg) => cfg.zhipuVisionModel,
+  },
+];
+
 export function buildRankedMultimodalCascade(
-  config: CascadeEnvConfig = env
+  config: CascadeEnvConfig = env,
+  tierSpecs: readonly MultimodalTierSpec[] = DEFAULT_MULTIMODAL_TIER_SPECS
 ): MultimodalProvider[] {
   const list: MultimodalProvider[] = [];
   const seenProviderModels = new Set<string>();
 
-  const pushUnique = (provider: MultimodalProvider) => {
-    const dedupKey = `${provider.url}::${provider.model}`;
-    if (!provider.model || seenProviderModels.has(dedupKey)) {
-      return;
+  for (const spec of tierSpecs) {
+    const apiKey = spec.resolveApiKey(config).trim();
+    const model = spec.resolveModel(config).trim();
+    if (!apiKey || !model) {
+      continue;
+    }
+
+    const dedupKey = `${spec.url}::${model}`;
+    if (seenProviderModels.has(dedupKey)) {
+      continue;
     }
     seenProviderModels.add(dedupKey);
-    list.push(provider);
-  };
 
-  if (config.modelScopeApiKey) {
-    pushUnique({
-      rank: 1,
-      label: `modelscope:${config.modelScopeModel}`,
-      url: MODELSCOPE_URL,
-      apiKey: config.modelScopeApiKey,
-      model: config.modelScopeModel,
-      textExtraBody: { enable_thinking: false },
-    });
-  }
-
-  if (config.openRouterApiKey) {
-    const primaryOpenRouterModel =
-      config.openRouterFreeVisionModel || "nvidia/nemotron-3.5-super-vl:free";
-    pushUnique({
-      rank: 2,
-      label: `openrouter:${primaryOpenRouterModel}`,
-      url: OPENROUTER_URL,
-      apiKey: config.openRouterApiKey,
-      model: primaryOpenRouterModel,
-      textExtraBody: primaryOpenRouterModel.includes("nemotron")
-        ? { reasoning: { effort: "none" } }
-        : undefined,
-    });
-    pushUnique({
-      rank: 3,
-      label: "openrouter:google/gemma-4-31b-it:free",
-      url: OPENROUTER_URL,
-      apiKey: config.openRouterApiKey,
-      model: "google/gemma-4-31b-it:free",
-    });
-    pushUnique({
-      rank: 4,
-      label: "openrouter:google/gemma-4-26b-a4b-it:free",
-      url: OPENROUTER_URL,
-      apiKey: config.openRouterApiKey,
-      model: "google/gemma-4-26b-a4b-it:free",
-    });
-  }
-
-  if (config.zhipuApiKey) {
-    pushUnique({
-      rank: 5,
-      label: "zhipu:glm-4.1v-thinking-flash",
-      url: ZHIPU_URL,
-      apiKey: config.zhipuApiKey,
-      model: "glm-4.1v-thinking-flash",
-    });
-    pushUnique({
-      rank: 6,
-      label: `zhipu:${config.zhipuVisionModel}`,
-      url: ZHIPU_URL,
-      apiKey: config.zhipuApiKey,
-      model: config.zhipuVisionModel,
+    const textExtraBody = spec.resolveTextExtraBody?.(model);
+    list.push({
+      rank: spec.rank,
+      label: `${spec.providerPrefix}:${model}`,
+      url: spec.url,
+      apiKey,
+      model,
+      ...(textExtraBody ? { textExtraBody } : {}),
     });
   }
 
@@ -151,7 +169,7 @@ export async function invokeMultimodalCascadeJson(
           body: JSON.stringify({
             model: attempt.model,
             messages: options.messages,
-            temperature: options.temperature ?? 0.15,
+            temperature: options.temperature ?? DEFAULT_CASCADE_TEMPERATURE,
             max_tokens: options.maxTokens,
             ...(options.includeTextExtraBody ? (attempt.textExtraBody ?? {}) : {}),
           }),

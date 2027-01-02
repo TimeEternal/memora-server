@@ -1,19 +1,21 @@
 import crypto from "node:crypto";
 import { DsqlSigner } from "@aws-sdk/dsql-signer";
-import type pg from "pg";
+import {
+  CONTEXT_RECOMMENDATION_SCAN_LIMIT,
+  GEOFENCE_DEFAULT_RADIUS_M,
+  STORE_DEFAULT_ACCESSIBLE_LIMIT,
+  STORE_MAX_ACCESSIBLE_LIMIT,
+  SYNC_INITIAL_ASSET_LIMIT,
+} from "../config/constants.js";
 import { env } from "../config/env.js";
-import { createDsqlClient } from "../services/aws-clients.js";
+import { createDsqlClient, invalidateDsqlAuthToken } from "../services/aws-clients.js";
 import type {
   AssetRecord,
   ContextRecommendationItem,
   DevicePushTokenRecord,
-  ExtractedFields,
   IdentityProvider,
-  LocationContext,
-  MemoryLifecycle,
   MemoryLinkRecord,
   MemoryRecord,
-  MemoryRelationType,
   SpaceMemberRecord,
   SpaceRecord,
   SpaceRole,
@@ -21,6 +23,14 @@ import type {
   UserRecord,
 } from "../types/domain.js";
 import { AppError } from "../utils/errors.js";
+import {
+  mapAssetRow,
+  mapMemoryLinkRow,
+  mapMemoryRow,
+  mapSpaceMemberRow,
+  mapSpaceRow,
+  mapUserRow,
+} from "./dsql.mappers.js";
 import type {
   AccessibleMemoriesResult,
   AccessibleMemoryDetailResult,
@@ -42,27 +52,61 @@ import {
   INVITE_CODE_TTL_MS,
   normalizePushTokenInput,
   parseIsoTimestamp,
-  parseJsonOrNull,
   rankContextRecommendations,
   SHARED_SPACE_MAX_MEMBERS,
   validateAssetRegistrationInput,
 } from "./store.utils.js";
 
+export interface DsqlQueryClient {
+  connect(): Promise<void>;
+  query(text: string, values?: unknown[]): Promise<{ rows: Record<string, unknown>[] }>;
+  end(): Promise<void>;
+}
+
+export type DsqlClientFactory = (bypassTokenCache?: boolean) => Promise<DsqlQueryClient>;
+
+function isPgAuthError(err: unknown): boolean {
+  const code = (err as { code?: unknown })?.code;
+  return code === "28P01" || code === "28000";
+}
+
 export class DsqlStore implements MemoraStore {
   private readonly hostname: string;
   private readonly region: string;
   private readonly signer: DsqlSigner;
+  private readonly clientFactory?: DsqlClientFactory;
   private readonly nextSyncVersion = createMonotonicVersionGenerator();
 
-  constructor(hostname: string, region: string) {
+  constructor(hostname: string, region: string, clientFactory?: DsqlClientFactory) {
     this.hostname = hostname;
     this.region = region;
     this.signer = new DsqlSigner({ hostname, region });
+    this.clientFactory = clientFactory;
   }
 
-  private async withClient<T>(fn: (client: pg.Client) => Promise<T>): Promise<T> {
-    const client = await createDsqlClient(this.hostname, this.region, this.signer);
-    await client.connect();
+  private async openClient(bypassTokenCache = false): Promise<DsqlQueryClient> {
+    if (this.clientFactory) {
+      return this.clientFactory(bypassTokenCache);
+    }
+    return createDsqlClient(this.hostname, this.region, this.signer, {
+      bypassTokenCache,
+    }) as unknown as Promise<DsqlQueryClient>;
+  }
+
+  private async withClient<T>(fn: (client: DsqlQueryClient) => Promise<T>): Promise<T> {
+    let client = await this.openClient(false);
+    try {
+      await client.connect();
+    } catch (err) {
+      await client.end().catch(() => undefined);
+      if (!isPgAuthError(err)) {
+        throw err;
+      }
+      invalidateDsqlAuthToken(this.signer);
+      client = await this.openClient(true);
+      await client.connect();
+    }
+
     try {
       return await fn(client);
     } finally {
@@ -70,7 +114,7 @@ export class DsqlStore implements MemoraStore {
     }
   }
 
-  private async withTransaction<T>(fn: (client: pg.Client) => Promise<T>): Promise<T> {
+  private async withTransaction<T>(fn: (client: DsqlQueryClient) => Promise<T>): Promise<T> {
     return this.withClient(async (client) => {
       await client.query("BEGIN");
       try {
@@ -82,58 +126,6 @@ export class DsqlStore implements MemoraStore {
         throw err;
       }
     });
-  }
-
-  private mapSpace(row: Record<string, unknown>): SpaceRecord {
-    return {
-      spaceId: String(row.space_id),
-      ownerId: String(row.owner_id),
-      name: String(row.name),
-      spaceType: row.space_type === "shared" ? "shared" : "personal",
-      inviteCode: row.invite_code ? String(row.invite_code) : undefined,
-      inviteExpiresAt: row.invite_expires_at ? parseIsoTimestamp(row.invite_expires_at) : undefined,
-      syncVersion: Number(row.sync_version ?? 1),
-      isDeleted: Boolean(row.is_deleted),
-      createdAt: parseIsoTimestamp(row.created_at),
-      updatedAt: parseIsoTimestamp(row.updated_at),
-    };
-  }
-
-  private mapMemory(row: Record<string, unknown>): MemoryRecord {
-    const hasLoc = Boolean(
-      row.location_name ||
-        row.business_district ||
-        row.latitude != null ||
-        row.longitude != null
-    );
-    const location: LocationContext | null = hasLoc
-      ? {
-          locationName: row.location_name ? String(row.location_name) : null,
-          businessDistrict: row.business_district ? String(row.business_district) : null,
-          latitude: row.latitude != null ? Number(row.latitude) : null,
-          longitude: row.longitude != null ? Number(row.longitude) : null,
-          geofenceRadiusMeters: Number(row.geofence_radius_m ?? 500),
-          geofenceEnabled: Boolean(row.geofence_enabled),
-        }
-      : null;
-
-    return {
-      memoryId: String(row.memory_id),
-      spaceId: String(row.space_id),
-      threadId: row.thread_id ? String(row.thread_id) : null,
-      creatorId: String(row.creator_id),
-      lifecycle: (row.lifecycle as MemoryLifecycle) || "active",
-      expireArchiveAt: row.expire_archive_at ? parseIsoTimestamp(row.expire_archive_at) : null,
-      title: String(row.title ?? ""),
-      userNote: String(row.user_note ?? ""),
-      attachedUrl: row.attached_url ? String(row.attached_url) : null,
-      location,
-      aiFields: parseJsonOrNull<ExtractedFields>(row.ai_fields_json as string | null),
-      userFields: parseJsonOrNull<Partial<ExtractedFields>>(row.user_fields_json as string | null),
-      syncVersion: Number(row.sync_version ?? 1),
-      createdAt: parseIsoTimestamp(row.created_at),
-      updatedAt: parseIsoTimestamp(row.updated_at),
-    };
   }
 
   async findOrCreateUserByIdentity(
@@ -152,15 +144,7 @@ export class DsqlStore implements MemoraStore {
       );
 
       if (existing.rows.length > 0) {
-        const r = existing.rows[0] as Record<string, unknown>;
-        const user: UserRecord = {
-          userId: String(r.user_id),
-          nickname: String(r.nickname),
-          avatarKey: r.avatar_key ? String(r.avatar_key) : undefined,
-          status: "active",
-          createdAt: parseIsoTimestamp(r.created_at),
-          updatedAt: parseIsoTimestamp(r.updated_at),
-        };
+        const user = mapUserRow(existing.rows[0]);
         const spacesRes = await db.query(
           `SELECT s.* FROM spaces s
            JOIN space_members m ON m.space_id = s.space_id
@@ -170,8 +154,13 @@ export class DsqlStore implements MemoraStore {
         );
         const defaultSpace =
           spacesRes.rows.length > 0
-            ? this.mapSpace(spacesRes.rows[0] as Record<string, unknown>)
-            : await this.createSpaceWithClient(db, user.userId, DEFAULT_PERSONAL_SPACE_NAME, "personal");
+            ? mapSpaceRow(spacesRes.rows[0])
+            : await this.createSpaceWithClient(
+                db,
+                user.userId,
+                DEFAULT_PERSONAL_SPACE_NAME,
+                "personal"
+              );
         return { user, isNewUser: false, defaultSpace };
       }
 
@@ -204,7 +193,7 @@ export class DsqlStore implements MemoraStore {
   }
 
   private async createSpaceWithClient(
-    db: pg.Client,
+    db: DsqlQueryClient,
     ownerId: string,
     name: string,
     spaceType: SpaceType
@@ -260,7 +249,7 @@ export class DsqlStore implements MemoraStore {
          ORDER BY s.created_at ASC`,
         [userId]
       );
-      return res.rows.map((r) => this.mapSpace(r as Record<string, unknown>));
+      return res.rows.map((r) => mapSpaceRow(r));
     });
   }
 
@@ -281,7 +270,7 @@ export class DsqlStore implements MemoraStore {
       if (sRes.rows.length === 0) {
         throw new AppError(404, "INVITE_CODE_NOT_FOUND");
       }
-      const space = this.mapSpace(sRes.rows[0] as Record<string, unknown>);
+      const space = mapSpaceRow(sRes.rows[0]);
       if (space.inviteExpiresAt && Date.now() > Date.parse(space.inviteExpiresAt)) {
         throw new AppError(400, "INVITE_CODE_EXPIRED");
       }
@@ -292,7 +281,7 @@ export class DsqlStore implements MemoraStore {
         [space.spaceId, userId]
       );
 
-      const existingRow = existingMem.rows[0] as Record<string, unknown> | undefined;
+      const existingRow = existingMem.rows[0];
       const isAlreadyActive = existingRow?.status === "active";
 
       if (!isAlreadyActive) {
@@ -300,7 +289,7 @@ export class DsqlStore implements MemoraStore {
           `SELECT COUNT(*) AS cnt FROM space_members WHERE space_id = $1 AND status = 'active'`,
           [space.spaceId]
         );
-        if (Number((countRes.rows[0] as Record<string, unknown>).cnt) >= SHARED_SPACE_MAX_MEMBERS) {
+        if (Number(countRes.rows[0]?.cnt ?? 0) >= SHARED_SPACE_MAX_MEMBERS) {
           throw new AppError(400, "SHARED_SPACE_MEMBER_LIMIT_REACHED");
         }
       }
@@ -343,7 +332,7 @@ export class DsqlStore implements MemoraStore {
   }
 
   private async assertSpaceRoleWithClient(
-    db: pg.Client,
+    db: DsqlQueryClient,
     spaceId: string,
     userId: string,
     allowedRoles: SpaceRole[]
@@ -372,9 +361,7 @@ export class DsqlStore implements MemoraStore {
       const id = input.memoryId || crypto.randomUUID();
       const existingRes = await db.query(`SELECT * FROM memories WHERE memory_id = $1 LIMIT 1`, [id]);
       const existing =
-        existingRes.rows.length > 0
-          ? this.mapMemory(existingRes.rows[0] as Record<string, unknown>)
-          : undefined;
+        existingRes.rows.length > 0 ? mapMemoryRow(existingRes.rows[0]) : undefined;
 
       const record = buildMergedMemoryRecord({
         id,
@@ -407,7 +394,7 @@ export class DsqlStore implements MemoraStore {
             loc?.businessDistrict ?? null,
             loc?.latitude ?? null,
             loc?.longitude ?? null,
-            loc?.geofenceRadiusMeters ?? 500,
+            loc?.geofenceRadiusMeters ?? GEOFENCE_DEFAULT_RADIUS_M,
             Boolean(loc?.geofenceEnabled),
             record.aiFields ? JSON.stringify(record.aiFields) : null,
             record.userFields ? JSON.stringify(record.userFields) : null,
@@ -440,7 +427,7 @@ export class DsqlStore implements MemoraStore {
             loc?.businessDistrict ?? null,
             loc?.latitude ?? null,
             loc?.longitude ?? null,
-            loc?.geofenceRadiusMeters ?? 500,
+            loc?.geofenceRadiusMeters ?? GEOFENCE_DEFAULT_RADIUS_M,
             Boolean(loc?.geofenceEnabled),
             record.aiFields ? JSON.stringify(record.aiFields) : null,
             record.userFields ? JSON.stringify(record.userFields) : null,
@@ -462,8 +449,8 @@ export class DsqlStore implements MemoraStore {
       await db.query(
         `INSERT INTO assets (
           asset_id, memory_id, space_id, sha256, s3_original_key, s3_thumb_key,
-          mime_type, byte_size, ocr_text, audit_status, captured_at, created_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'pass', $10, $11)`,
+          mime_type, byte_size, width, height, ocr_text, audit_status, captured_at, created_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'pass', $12, $13)`,
         [
           assetId,
           input.memoryId,
@@ -473,6 +460,8 @@ export class DsqlStore implements MemoraStore {
           input.s3ThumbKey ?? null,
           input.mimeType,
           input.byteSize,
+          input.width ?? null,
+          input.height ?? null,
           input.ocrText,
           input.capturedAt ?? null,
           now,
@@ -554,66 +543,35 @@ export class DsqlStore implements MemoraStore {
         `SELECT * FROM memories WHERE space_id = $1 AND sync_version > $2 ORDER BY sync_version ASC`,
         [spaceId, sinceCursor]
       );
-      const memories = memRes.rows.map((r) => this.mapMemory(r as Record<string, unknown>));
+      const memories = memRes.rows.map((r) => mapMemoryRow(r));
 
-      const assetRes = await db.query(
-        `SELECT * FROM assets WHERE space_id = $1 ORDER BY created_at DESC LIMIT 200`,
-        [spaceId]
-      );
-      const assets: AssetRecord[] = assetRes.rows.map((row) => {
-        const r = row as Record<string, unknown>;
-        return {
-          assetId: String(r.asset_id),
-          memoryId: String(r.memory_id),
-          spaceId: String(r.space_id),
-          sha256: String(r.sha256),
-          s3OriginalKey: String(r.s3_original_key),
-          s3ThumbKey: r.s3_thumb_key ? String(r.s3_thumb_key) : undefined,
-          mimeType: String(r.mime_type),
-          byteSize: Number(r.byte_size),
-          ocrText: String(r.ocr_text ?? ""),
-          auditStatus: (r.audit_status as "pending" | "pass" | "block") || "pass",
-          capturedAt: r.captured_at ? parseIsoTimestamp(r.captured_at) : undefined,
-          createdAt: parseIsoTimestamp(r.created_at),
-        };
-      });
+      let assets: AssetRecord[] = [];
+      if (sinceCursor === 0) {
+        const assetRes = await db.query(
+          `SELECT * FROM assets WHERE space_id = $1 ORDER BY created_at DESC LIMIT $2`,
+          [spaceId, SYNC_INITIAL_ASSET_LIMIT]
+        );
+        assets = assetRes.rows.map((r) => mapAssetRow(r));
+      } else if (memories.length > 0) {
+        const changedMemoryIds = memories.map((m) => m.memoryId);
+        const assetRes = await db.query(
+          `SELECT * FROM assets WHERE space_id = $1 AND memory_id = ANY($2::text[]) ORDER BY created_at DESC`,
+          [spaceId, changedMemoryIds]
+        );
+        assets = assetRes.rows.map((r) => mapAssetRow(r));
+      }
 
       const linkRes = await db.query(
         `SELECT * FROM memory_links WHERE space_id = $1 AND sync_version > $2 ORDER BY sync_version ASC`,
         [spaceId, sinceCursor]
       );
-      const links: MemoryLinkRecord[] = linkRes.rows.map((row) => {
-        const r = row as Record<string, unknown>;
-        return {
-          linkId: String(r.link_id),
-          spaceId: String(r.space_id),
-          fromMemoryId: String(r.from_memory_id),
-          toMemoryId: String(r.to_memory_id),
-          relationType: r.relation_type as MemoryRelationType,
-          source: r.source === "ai_suggested" ? "ai_suggested" : "user",
-          confirmed: Boolean(r.confirmed),
-          isDeleted: Boolean(r.is_deleted),
-          syncVersion: Number(r.sync_version),
-          createdAt: parseIsoTimestamp(r.created_at),
-          updatedAt: parseIsoTimestamp(r.updated_at),
-        };
-      });
+      const links = linkRes.rows.map((r) => mapMemoryLinkRow(r));
 
       const memsRes = await db.query(
         `SELECT * FROM space_members WHERE space_id = $1 AND status = 'active'`,
         [spaceId]
       );
-      const members: SpaceMemberRecord[] = memsRes.rows.map((row) => {
-        const r = row as Record<string, unknown>;
-        return {
-          spaceId: String(r.space_id),
-          userId: String(r.user_id),
-          role: r.role as SpaceRole,
-          status: "active",
-          joinedAt: parseIsoTimestamp(r.joined_at),
-          updatedAt: parseIsoTimestamp(r.updated_at),
-        };
-      });
+      const members = memsRes.rows.map((r) => mapSpaceMemberRow(r));
 
       const nextCursor = Math.max(
         sinceCursor,
@@ -683,10 +641,10 @@ export class DsqlStore implements MemoraStore {
          WHERE m.user_id = $1 AND m.status = 'active'
            AND mem.lifecycle IN ('active', 'temp')
            AND mem.privacy = 'cloud'
-         ORDER BY mem.updated_at DESC LIMIT 200`,
-        [userId]
+         ORDER BY mem.updated_at DESC LIMIT $2`,
+        [userId, CONTEXT_RECOMMENDATION_SCAN_LIMIT]
       );
-      const memories = res.rows.map((row) => this.mapMemory(row as Record<string, unknown>));
+      const memories = res.rows.map((row) => mapMemoryRow(row));
       return rankContextRecommendations(memories, input);
     });
   }
@@ -695,13 +653,21 @@ export class DsqlStore implements MemoraStore {
     userId: string,
     options: ListAccessibleMemoriesOptions = {}
   ): Promise<AccessibleMemoriesResult> {
-    if (options.spaceId) {
-      await this.assertSpaceRole(options.spaceId, userId, ["owner", "editor", "viewer"]);
-    }
-    const limit = Math.max(1, Math.min(500, options.limit ?? 300));
+    const limit = Math.max(
+      1,
+      Math.min(STORE_MAX_ACCESSIBLE_LIMIT, options.limit ?? STORE_DEFAULT_ACCESSIBLE_LIMIT)
+    );
     const lifecycles = options.includeArchived ? ["active", "temp", "archived"] : ["active", "temp"];
 
     return this.withClient(async (db) => {
+      if (options.spaceId) {
+        await this.assertSpaceRoleWithClient(db, options.spaceId, userId, [
+          "owner",
+          "editor",
+          "viewer",
+        ]);
+      }
+
       const spacesRes = await db.query(
         `SELECT s.* FROM spaces s
          JOIN space_members m ON m.space_id = s.space_id
@@ -710,7 +676,7 @@ export class DsqlStore implements MemoraStore {
       );
       const spacesById = new Map<string, SpaceRecord>();
       for (const row of spacesRes.rows) {
-        const sp = this.mapSpace(row as Record<string, unknown>);
+        const sp = mapSpaceRow(row);
         spacesById.set(sp.spaceId, sp);
       }
 
@@ -731,7 +697,7 @@ export class DsqlStore implements MemoraStore {
          ORDER BY mem.updated_at DESC LIMIT $3`,
         params
       );
-      const memories = memRes.rows.map((row) => this.mapMemory(row as Record<string, unknown>));
+      const memories = memRes.rows.map((row) => mapMemoryRow(row));
 
       const ocrByMemoryId = new Map<string, string>();
       if (memories.length > 0) {
@@ -770,36 +736,20 @@ export class DsqlStore implements MemoraStore {
         [memoryId, userId]
       );
       if (memRes.rows.length === 0) return null;
-      const memory = this.mapMemory(memRes.rows[0] as Record<string, unknown>);
+      const memory = mapMemoryRow(memRes.rows[0]);
 
       const spaceRes = await db.query(
         `SELECT * FROM spaces WHERE space_id = $1 AND is_deleted = FALSE LIMIT 1`,
         [memory.spaceId]
       );
       if (spaceRes.rows.length === 0) return null;
-      const space = this.mapSpace(spaceRes.rows[0] as Record<string, unknown>);
+      const space = mapSpaceRow(spaceRes.rows[0]);
 
       const assetRes = await db.query(
         `SELECT * FROM assets WHERE space_id = $1 AND memory_id = $2`,
         [memory.spaceId, memory.memoryId]
       );
-      const assets: AssetRecord[] = assetRes.rows.map((row) => {
-        const r = row as Record<string, unknown>;
-        return {
-          assetId: String(r.asset_id),
-          memoryId: String(r.memory_id),
-          spaceId: String(r.space_id),
-          sha256: String(r.sha256),
-          s3OriginalKey: String(r.s3_original_key),
-          s3ThumbKey: r.s3_thumb_key ? String(r.s3_thumb_key) : undefined,
-          mimeType: String(r.mime_type),
-          byteSize: Number(r.byte_size),
-          ocrText: String(r.ocr_text ?? ""),
-          auditStatus: (r.audit_status as "pending" | "pass" | "block") || "pass",
-          capturedAt: r.captured_at ? parseIsoTimestamp(r.captured_at) : undefined,
-          createdAt: parseIsoTimestamp(r.created_at),
-        };
-      });
+      const assets = assetRes.rows.map((r) => mapAssetRow(r));
 
       const linkRes = await db.query(
         `SELECT * FROM memory_links
@@ -807,22 +757,7 @@ export class DsqlStore implements MemoraStore {
            AND (from_memory_id = $2 OR to_memory_id = $2)`,
         [memory.spaceId, memory.memoryId]
       );
-      const links: MemoryLinkRecord[] = linkRes.rows.map((row) => {
-        const r = row as Record<string, unknown>;
-        return {
-          linkId: String(r.link_id),
-          spaceId: String(r.space_id),
-          fromMemoryId: String(r.from_memory_id),
-          toMemoryId: String(r.to_memory_id),
-          relationType: r.relation_type as MemoryRelationType,
-          source: r.source === "ai_suggested" ? "ai_suggested" : "user",
-          confirmed: Boolean(r.confirmed),
-          isDeleted: Boolean(r.is_deleted),
-          syncVersion: Number(r.sync_version),
-          createdAt: parseIsoTimestamp(r.created_at),
-          updatedAt: parseIsoTimestamp(r.updated_at),
-        };
-      });
+      const links = linkRes.rows.map((r) => mapMemoryLinkRow(r));
 
       return { memory, space, assets, links };
     });
@@ -836,21 +771,21 @@ export class DsqlStore implements MemoraStore {
       const spaceIds = ownedSpaces.rows.map((r) => String(r.space_id));
       const deletedObjectKeys: string[] = [];
 
-      for (const sid of spaceIds) {
+      if (spaceIds.length > 0) {
         const assetRes = await db.query(
-          `SELECT s3_original_key, s3_thumb_key FROM assets WHERE space_id = $1`,
-          [sid]
+          `SELECT s3_original_key, s3_thumb_key FROM assets WHERE space_id = ANY($1::text[])`,
+          [spaceIds]
         );
         for (const a of assetRes.rows) {
           if (a.s3_original_key) deletedObjectKeys.push(String(a.s3_original_key));
           if (a.s3_thumb_key) deletedObjectKeys.push(String(a.s3_thumb_key));
         }
-        await db.query(`DELETE FROM reminders WHERE space_id = $1`, [sid]);
-        await db.query(`DELETE FROM assets WHERE space_id = $1`, [sid]);
-        await db.query(`DELETE FROM memory_links WHERE space_id = $1`, [sid]);
-        await db.query(`DELETE FROM memories WHERE space_id = $1`, [sid]);
-        await db.query(`DELETE FROM space_members WHERE space_id = $1`, [sid]);
-        await db.query(`DELETE FROM spaces WHERE space_id = $1`, [sid]);
+        await db.query(`DELETE FROM reminders WHERE space_id = ANY($1::text[])`, [spaceIds]);
+        await db.query(`DELETE FROM assets WHERE space_id = ANY($1::text[])`, [spaceIds]);
+        await db.query(`DELETE FROM memory_links WHERE space_id = ANY($1::text[])`, [spaceIds]);
+        await db.query(`DELETE FROM memories WHERE space_id = ANY($1::text[])`, [spaceIds]);
+        await db.query(`DELETE FROM space_members WHERE space_id = ANY($1::text[])`, [spaceIds]);
+        await db.query(`DELETE FROM spaces WHERE space_id = ANY($1::text[])`, [spaceIds]);
       }
 
       await db.query(`DELETE FROM reminders WHERE user_id = $1`, [userId]);

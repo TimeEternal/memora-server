@@ -1,3 +1,8 @@
+import {
+  GEOFENCE_DEFAULT_RADIUS_M,
+  GEOFENCE_MAX_RADIUS_M,
+  GEOFENCE_MIN_RADIUS_M,
+} from "../config/constants.js";
 import type {
   ExtractedFields,
   LocationContext,
@@ -112,7 +117,12 @@ export function parseLocationContext(value: unknown): LocationContext | null | u
     longitude: lng,
     geofenceRadiusMeters:
       value.geofenceRadiusMeters !== undefined
-        ? clampInt(value.geofenceRadiusMeters, 500, 50, 50_000)
+        ? clampInt(
+            value.geofenceRadiusMeters,
+            GEOFENCE_DEFAULT_RADIUS_M,
+            GEOFENCE_MIN_RADIUS_M,
+            GEOFENCE_MAX_RADIUS_M
+          )
         : undefined,
     geofenceEnabled:
       typeof value.geofenceEnabled === "boolean" ? value.geofenceEnabled : undefined,

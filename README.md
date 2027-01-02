@@ -160,17 +160,33 @@ curl -X POST "<API_BASE>/v1/geo/resolve-poi" \
 
 ```text
 src/
-├── config/env.ts                # 环境变量集中加载（无硬编码密钥与线上域名）
+├── config/
+│   ├── constants.ts             # HTTP 头、分页上限、S3/DSQL 超时与地理围栏命名常量
+│   └── env.ts                   # 环境变量集中加载（无硬编码密钥与线上域名）
+├── domain/
+│   └── memory-categories.ts     # 12 类记忆卡片声明式策略注册表（别名、分类推断、实景后缀）
 ├── index.ts                     # HTTP / AWS Lambda 双模入口路由
+├── routes/                      # 模块化路由与可插拔依赖适配器（Auth / Workspace / AI-Geo / MCP）
 ├── services/
-│   ├── ai.openrouter.ts         # 6 级多模态 VL 容灾链路、意图路由、动机增强与看图
-│   ├── auth.service.ts          # 华为 OAuth / SMS OTP / JWT 认证服务
-│   ├── poi.service.ts           # EXIF 坐标转景点/地标解析服务
-│   ├── s3.service.ts            # 私有 S3 预签名上传/读取服务
-│   └── web-image.service.ts     # 实景配图检索、S3 镜像与短链代理读取
+│   ├── ai/                      # 6 级多模态 VL 容灾声明式策略、响应解析与防幻觉校验
+│   ├── ai.openrouter.ts         # 意图路由、动机增强、EXIF 自动补全与多模态看图编排
+│   ├── auth.service.ts          # 华为 OAuth / SMS OTP / JWT 认证与热实例验签缓存
+│   ├── aws-clients.ts           # S3 单例与 Aurora DSQL IAM 令牌 TTL 缓存
+│   ├── poi.service.ts           # EXIF 坐标转景点/地标解析服务（可插拔数据源 + 网格 LRU 缓存）
+│   ├── s3.service.ts            # 私有 S3 预签名上传/读取与并发批量清理服务
+│   ├── search/                  # 抗 OCR 空格折叠检索、拼音匹配与 Int8 量化最小堆向量预筛
+│   ├── temporal-resolver.ts     # 相对时间词转绝对 ISO-8601 时间戳解析器
+│   └── web-image.service.ts     # 实景配图检索、二进制魔数/尺寸校验、S3 镜像与短链缓存代理
 ├── store/
-│   ├── dsql.store.ts            # Amazon Aurora DSQL 持久化实现
+│   ├── dsql.mappers.ts          # Aurora DSQL 行记录到领域模型的纯函数映射器
+│   ├── dsql.store.ts            # Amazon Aurora DSQL 持久化实现（批量删除与按需增量同步）
 │   └── memory.store.ts          # 本地内存回退存储（无数据库时用于本地开发）
+├── utils/
+│   ├── errors.ts                # 表驱动 HTTP 错误码映射与异常脱敏
+│   ├── http.ts                  # 带 AbortController 超时控制的 HTTP 工具
+│   ├── image-metadata.ts        # 零依赖有界前缀图像魔数、尺寸与 JPEG/TIFF EXIF 解析器
+│   ├── lru-cache.ts             # 带字节预算与 Singleflight 并发合并的 O(1) LRU+TTL 缓存
+│   └── validation.ts            # 输入校验与防路径穿越守卫
 └── scripts/
     ├── migrate-dsql.ts          # Aurora DSQL 表与异步索引迁移脚本
     └── test-openrouter.ts       # AI 提取接口本地烟测脚本

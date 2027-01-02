@@ -1,3 +1,14 @@
+import {
+  SEARCH_CANDIDATE_FETCH_LIMIT,
+  SEARCH_DEFAULT_EXCERPT_LENGTH,
+  SEARCH_DEFAULT_LIMIT,
+  SEARCH_MAX_LIMIT,
+} from "../../config/constants.js";
+import {
+  matchesMemoryCategory,
+  resolveCategoryAlias,
+} from "../../domain/memory-categories.js";
+import type { MemoraStore } from "../../store/store.interface.js";
 import type { ExtractedFields, MemoryRecord, SpaceRecord } from "../../types/domain.js";
 
 export interface HighlightSpan {
@@ -82,6 +93,42 @@ function isWhitespaceChar(ch: string): boolean {
 
 function isAsciiAlphaNum(code: number): boolean {
   return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+/**
+ * Fast zero-offset-allocation text folding for candidate scanning.
+ * Produces the exact same normalized string as `foldTextWithOffsets(text).folded`
+ * without allocating per-character offset arrays across hundreds of OCR blocks.
+ */
+export function foldSearchText(text: string): string {
+  if (!text) return "";
+  let folded = "";
+  let hasPendingSpace = false;
+  let prevCharCode = 0;
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charAt(i);
+    const code = text.charCodeAt(i);
+
+    if (isWhitespaceChar(ch)) {
+      if (prevCharCode !== 0) {
+        hasPendingSpace = true;
+      }
+      continue;
+    }
+
+    if (hasPendingSpace) {
+      if (!(isHanCodePoint(prevCharCode) && isHanCodePoint(code))) {
+        folded += " ";
+      }
+      hasPendingSpace = false;
+    }
+
+    folded += code >= 65 && code <= 90 ? String.fromCharCode(code + 32) : ch.toLowerCase();
+    prevCharCode = code;
+  }
+
+  return folded;
 }
 
 /**
@@ -440,46 +487,6 @@ export function extractExcerpt(
   };
 }
 
-const CATEGORY_ALIAS_MAP: Record<string, string> = {
-  coupon: "coupon",
-  券: "coupon",
-  团购: "coupon",
-  优惠券: "coupon",
-  dining: "dining",
-  food: "dining",
-  探店: "dining",
-  餐厅: "dining",
-  吃: "dining",
-  美食: "dining",
-  parking: "parking",
-  车位: "parking",
-  停车: "parking",
-  pickup: "pickup",
-  快递: "pickup",
-  取件: "pickup",
-  notice: "notice",
-  通知: "notice",
-  提醒: "notice",
-  order: "order",
-  订单: "order",
-  购物: "order",
-  reference: "reference",
-  装修: "reference",
-  参考: "reference",
-  travel: "travel",
-  攻略: "travel",
-  旅游: "travel",
-  medical: "medical",
-  复查: "medical",
-  医院: "medical",
-  ticket: "ticket",
-  门票: "ticket",
-  演出: "ticket",
-  recipe: "recipe",
-  菜谱: "recipe",
-  食谱: "recipe",
-};
-
 interface TimeWindowMatch {
   afterMs: number;
   beforeMs: number;
@@ -624,7 +631,7 @@ export function parseMemoryQuery(raw: string, nowMs = Date.now()): ParsedMemoryQ
         }
       }
 
-      const mappedCat = CATEGORY_ALIAS_MAP[prefix];
+      const mappedCat = resolveCategoryAlias(prefix);
       if (mappedCat) {
         applyCategory(mappedCat, tok.slice(0, colonIdx));
         if (rest) kept.push(rest);
@@ -784,30 +791,6 @@ function getEffectiveFields(mem: MemoryRecord): ExtractedFields {
   };
 }
 
-function matchesCategory(mem: MemoryRecord, category: string): boolean {
-  const fields = getEffectiveFields(mem);
-  const cat = (fields.category ?? "").toLowerCase();
-  if (cat === category) return true;
-  // Support extended lifestyle categories via title/tags heuristics for server schema compatibility
-  const combined = `${mem.title} ${mem.userNote} ${(fields.implicitTags ?? []).join(" ")}`;
-  switch (category) {
-    case "parking":
-      return /停车|车位|车库/.test(combined);
-    case "pickup":
-      return /取件|快递|驿站|丰巢/.test(combined);
-    case "travel":
-      return /旅游|攻略|景点|民宿/.test(combined);
-    case "medical":
-      return /医院|复查|门诊|体检/.test(combined);
-    case "ticket":
-      return /门票|演唱会|检票|电影票/.test(combined);
-    case "recipe":
-      return /菜谱|食谱|做法|食材/.test(combined);
-    default:
-      return false;
-  }
-}
-
 /**
  * Searches accessible memories using OCR-space-tolerant folding, structured
  * inline/NL filter predicates, clean-room Pinyin matching, archived demotion,
@@ -817,7 +800,7 @@ export function searchAccessibleMemories(
   input: SearchAccessibleMemoriesInput
 ): SearchAccessibleMemoriesResult {
   const nowMs = input.nowMs ?? Date.now();
-  const limit = Math.max(1, Math.min(100, input.limit ?? 20));
+  const limit = Math.max(1, Math.min(SEARCH_MAX_LIMIT, input.limit ?? SEARCH_DEFAULT_LIMIT));
   const parsed = parseMemoryQuery(input.query, nowMs);
   const allowArchived = Boolean(input.includeArchived || parsed.includeArchived);
 
@@ -830,8 +813,10 @@ export function searchAccessibleMemories(
     };
   }
 
-  const freeFolded = foldTextWithOffsets(parsed.freeText).folded;
+  const freeFolded = foldSearchText(parsed.freeText);
   const expandedTerms = freeFolded ? expandSearchTerms(freeFolded) : [];
+  const spaceHintFold = parsed.spaceHint ? foldSearchText(parsed.spaceHint) : null;
+  const foldedSpaceNameById = new Map<string, string>();
 
   interface ScoredCandidate {
     hit: MemorySearchHit;
@@ -849,13 +834,16 @@ export function searchAccessibleMemories(
     if (input.spaceId && mem.spaceId !== input.spaceId) continue;
 
     const spaceName = input.spacesById.get(mem.spaceId)?.name ?? "";
-    if (parsed.spaceHint) {
-      const hintFold = foldTextWithOffsets(parsed.spaceHint).folded;
-      const spaceFold = foldTextWithOffsets(spaceName).folded;
-      if (!spaceFold.includes(hintFold)) continue;
+    if (spaceHintFold !== null) {
+      let spaceFold = foldedSpaceNameById.get(mem.spaceId);
+      if (spaceFold === undefined) {
+        spaceFold = foldSearchText(spaceName);
+        foldedSpaceNameById.set(mem.spaceId, spaceFold);
+      }
+      if (!spaceFold.includes(spaceHintFold)) continue;
     }
 
-    if (parsed.category && !matchesCategory(mem, parsed.category)) continue;
+    if (parsed.category && !matchesMemoryCategory(mem, parsed.category)) continue;
 
     const updatedMs = Date.parse(mem.updatedAt) || Date.parse(mem.createdAt) || 0;
     if (parsed.afterMs !== null && updatedMs < parsed.afterMs) continue;
@@ -874,7 +862,7 @@ export function searchAccessibleMemories(
           spaceName,
           score: 1,
           matchSource: "filter",
-          excerpt: previewSource.slice(0, 88),
+          excerpt: previewSource.slice(0, SEARCH_DEFAULT_EXCERPT_LENGTH),
           highlights: [],
         },
         tier: 0,
@@ -904,10 +892,10 @@ export function searchAccessibleMemories(
       .filter(Boolean)
       .join(" ");
 
-    const titleNoteFold = foldTextWithOffsets(titleNoteText).folded;
-    const locationFold = foldTextWithOffsets(locationText).folded;
-    const tagFieldFold = foldTextWithOffsets(tagFieldText).folded;
-    const ocrFold = foldTextWithOffsets(ocrText).folded;
+    const titleNoteFold = foldSearchText(titleNoteText);
+    const locationFold = foldSearchText(locationText);
+    const tagFieldFold = foldSearchText(tagFieldText);
+    const ocrFold = foldSearchText(ocrText);
 
     let score = 0;
     let tier = 3; // 0: title/note, 1: location/tags, 2: ocr, 3: pinyin
@@ -1019,5 +1007,57 @@ export function searchAccessibleMemories(
     conflict: false,
     total: candidates.length,
     hits: candidates.slice(0, limit).map((c) => c.hit),
+  };
+}
+
+export interface ExecuteUserMemorySearchOptions {
+  query: string;
+  spaceId?: string;
+  includeArchived?: boolean;
+  limit?: number;
+}
+
+export interface ExecuteUserMemorySearchResult extends SearchAccessibleMemoriesResult {
+  query: string;
+}
+
+/**
+ * Shared read-only memory search pipeline used by both REST (`GET /v1/memories/search`)
+ * and remote MCP (`search_memories`) endpoints.
+ */
+export async function executeAccessibleMemorySearch(
+  store: MemoraStore,
+  userId: string,
+  options: ExecuteUserMemorySearchOptions
+): Promise<ExecuteUserMemorySearchResult> {
+  const query = options.query.trim();
+  const parsed = parseMemoryQuery(query);
+  const includeArchived = Boolean(options.includeArchived) || parsed.includeArchived;
+  const rawLimit = options.limit ?? SEARCH_DEFAULT_LIMIT;
+  const limit = Number.isFinite(rawLimit)
+    ? Math.max(1, Math.min(SEARCH_MAX_LIMIT, Math.floor(rawLimit)))
+    : SEARCH_DEFAULT_LIMIT;
+
+  const accessible = await store.listAccessibleMemories(userId, {
+    spaceId: options.spaceId,
+    includeArchived,
+    limit: SEARCH_CANDIDATE_FETCH_LIMIT,
+  });
+  const res = searchAccessibleMemories({
+    memories: accessible.memories,
+    spacesById: accessible.spacesById,
+    ocrByMemoryId: accessible.ocrByMemoryId,
+    query,
+    spaceId: options.spaceId,
+    includeArchived,
+    limit,
+  });
+
+  return {
+    query,
+    parsedFilters: res.parsedFilters,
+    conflict: res.conflict,
+    total: res.total,
+    hits: res.hits,
   };
 }

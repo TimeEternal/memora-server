@@ -1,14 +1,26 @@
+import type { MemoryCategory } from "../domain/memory-categories.js";
+
+export type { MemoryCategory };
+
 export type IdentityProvider = "huawei" | "phone";
+export type UserStatus = "active" | "deleting";
 export type SpaceType = "personal" | "shared";
 export type SpaceRole = "owner" | "editor" | "viewer";
+export type SpaceMemberStatus = "active" | "left" | "removed";
 export type MemoryLifecycle = "active" | "archived" | "temp" | "deleted";
 export type MemoryRelationType = "supersedes" | "supplement" | "same_topic";
+export type MemoryLinkSource = "user" | "ai_suggested";
+export type AssetAuditStatus = "pending" | "pass" | "block";
+export type ReminderStatus = "pending" | "done" | "canceled";
+export type RecommendationTriggerType = "geofence" | "deadline" | "shared_recent";
+export type CoverImageSource = "none" | "bing_s3" | "wikimedia_s3" | "wikimedia";
+export type VoiceIntent = "save" | "ask";
 
 export interface UserRecord {
   userId: string;
   nickname: string;
   avatarKey?: string;
-  status: "active" | "deleting";
+  status: UserStatus;
   createdAt: string;
   updatedAt: string;
 }
@@ -38,14 +50,14 @@ export interface SpaceMemberRecord {
   spaceId: string;
   userId: string;
   role: SpaceRole;
-  status: "active" | "left" | "removed";
+  status: SpaceMemberStatus;
   joinedAt: string;
   updatedAt: string;
 }
 
 export interface ExtractedFields {
   title?: string;
-  category?: "coupon" | "dining" | "notice" | "order" | "reference" | "other";
+  category?: MemoryCategory;
   expiryDate?: string | null;       // ISO date or partial e.g. "12-31"
   expiryYearConfirmed?: boolean;
   bookingDeadline?: string | null;  // Distinct from expiryDate
@@ -104,7 +116,7 @@ export interface ContextRecommendationItem {
   spaceId: string;
   title: string;
   userNote: string;
-  triggerType: "geofence" | "deadline" | "shared_recent";
+  triggerType: RecommendationTriggerType;
   distanceMeters?: number;
   pushTitle: string;
   pushBody: string;
@@ -122,7 +134,7 @@ export interface AssetRecord {
   width?: number;
   height?: number;
   ocrText: string;
-  auditStatus: "pending" | "pass" | "block";
+  auditStatus: AssetAuditStatus;
   capturedAt?: string;
   createdAt: string;
 }
@@ -133,7 +145,7 @@ export interface MemoryLinkRecord {
   fromMemoryId: string;
   toMemoryId: string;
   relationType: MemoryRelationType;
-  source: "user" | "ai_suggested";
+  source: MemoryLinkSource;
   confirmed: boolean;
   isDeleted: boolean;
   syncVersion: number;
@@ -148,7 +160,7 @@ export interface ReminderRecord {
   userId: string;
   remindAt: string;
   timezone: string;
-  status: "pending" | "done" | "canceled";
+  status: ReminderStatus;
   syncVersion: number;
   createdAt: string;
   updatedAt: string;

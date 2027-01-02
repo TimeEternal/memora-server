@@ -1,4 +1,8 @@
 import {
+  CONTENT_TYPE_NOSNIFF_HEADER,
+  COVER_CACHE_CONTROL_HEADER,
+} from "../config/constants.js";
+import {
   analyzePhotoVisionFree,
   enrichMotivationFree,
   routeVoiceIntentFree,
@@ -10,17 +14,23 @@ import {
   parseRecentMemoryHints,
   parseVoiceRouteMemories,
 } from "../utils/validation.js";
-import type { HttpRequestContext, HttpResponsePayload } from "./types.js";
+import type { HttpRequestContext, HttpResponsePayload, RouteDeps } from "./types.js";
 
 export async function handlePublicAiGeoRoutes(
-  ctx: HttpRequestContext
+  ctx: HttpRequestContext,
+  deps?: Partial<RouteDeps>
 ): Promise<HttpResponsePayload | null> {
   const { method, path, query, body } = ctx;
+  const readCoverFn = deps?.storage?.readWebCover ?? readWebCoverFromS3;
+  const enrichFn = deps?.ai?.enrichMotivation ?? enrichMotivationFree;
+  const routeIntentFn = deps?.ai?.routeVoiceIntent ?? routeVoiceIntentFree;
+  const analyzePhotoFn = deps?.ai?.analyzePhotoVision ?? analyzePhotoVisionFree;
+  const resolvePoiFn = deps?.poi?.resolveScenicPoi ?? resolveScenicPoi;
 
   // Direct binary image proxy for AI auto-fetched web covers
   if (method === "GET" && path === "/v1/media/cover") {
     const key = query.get("key") ?? "";
-    const obj = await readWebCoverFromS3(key);
+    const obj = await readCoverFn(key);
     if (!obj) {
       return {
         status: 404,
@@ -31,8 +41,8 @@ export async function handlePublicAiGeoRoutes(
       status: 200,
       headers: {
         "Content-Type": obj.contentType,
-        "Cache-Control": "public, max-age=86400",
-        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": COVER_CACHE_CONTROL_HEADER,
+        "X-Content-Type-Options": CONTENT_TYPE_NOSNIFF_HEADER,
       },
       body: obj.base64,
       isBase64Encoded: true,
@@ -42,7 +52,7 @@ export async function handlePublicAiGeoRoutes(
   // Voice-First Motivation Understanding & Auto Web Cover Image
   // Accessible in local-first guest mode so voice-first capture works on first launch.
   if (method === "POST" && path === "/v1/ai/enrich-motivation") {
-    const result = await enrichMotivationFree({
+    const result = await enrichFn({
       voiceText: asOptionalString(body.voiceText),
       ocrText: asOptionalString(body.ocrText),
       hasLocalPhoto: Boolean(body.hasLocalPhoto),
@@ -56,7 +66,7 @@ export async function handlePublicAiGeoRoutes(
   if (method === "POST" && path === "/v1/geo/resolve-poi") {
     const lat = typeof body.latitude === "number" ? body.latitude : Number(body.latitude);
     const lng = typeof body.longitude === "number" ? body.longitude : Number(body.longitude);
-    const result = await resolveScenicPoi({
+    const result = await resolvePoiFn({
       latitude: lat,
       longitude: lng,
       rawAddress: asOptionalString(body.rawAddress),
@@ -69,7 +79,7 @@ export async function handlePublicAiGeoRoutes(
   if (method === "POST" && path === "/v1/ai/route-intent") {
     const voiceText =
       asOptionalString(body.voiceText) ?? asOptionalString(body.utterance) ?? "";
-    const result = await routeVoiceIntentFree({
+    const result = await routeIntentFn({
       voiceText,
       memories: parseVoiceRouteMemories(body.memories),
     });
@@ -78,7 +88,7 @@ export async function handlePublicAiGeoRoutes(
 
   // Real Multimodal Photo Vision Cascade
   if (method === "POST" && path === "/v1/ai/analyze-photo") {
-    const result = await analyzePhotoVisionFree({
+    const result = await analyzePhotoFn({
       imageBase64: asOptionalString(body.imageBase64) ?? "",
       mimeType: asOptionalString(body.mimeType) ?? "image/jpeg",
       ocrText: asOptionalString(body.ocrText),

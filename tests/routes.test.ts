@@ -115,6 +115,9 @@ describe("HTTP routing and Lambda handler integration", () => {
     assert.deepEqual(badLifecycleRes.body, { error: "INVALID_MEMORY_LIFECYCLE" });
 
     // 6. Upsert two memories, link them, and sync incrementally
+    const futureExpiry = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000)
+      .toISOString()
+      .slice(0, 10);
     const m1Res = await routeRequest(
       {
         method: "POST",
@@ -124,7 +127,7 @@ describe("HTTP routing and Lambda handler integration", () => {
         body: {
           spaceId: authData.defaultSpaceId,
           title: "海底捞优惠券",
-          aiFields: { expiryDate: "2026-12-31" },
+          aiFields: { expiryDate: futureExpiry },
         },
       },
       deps
@@ -305,5 +308,105 @@ describe("HTTP routing and Lambda handler integration", () => {
     );
     assert.equal(crashRes.status, 500);
     assert.deepEqual(crashRes.body, { error: "INTERNAL_ERROR" });
+  });
+
+  it("supports pluggable RouteDeps adapters and enforces auth-first 403 on asset presign", async () => {
+    const testStore = new PrototypeStore();
+    const alice = testStore.findOrCreateUserByIdentity("phone", "+8613500000011", "Alice");
+    const outsider = testStore.findOrCreateUserByIdentity("phone", "+8613500000022", "Outsider");
+    const outsiderToken = (
+      await routeRequest(
+        {
+          method: "POST",
+          path: "/v1/auth/huawei",
+          query: new URLSearchParams(),
+          headers: {},
+          body: { authorizationCode: "mock_code_1234" },
+        },
+        {
+          store: testStore,
+          auth: {
+            exchangeHuaweiAuthCode: async () => ({
+              unionId: "hw_union_outsider",
+              displayName: "Outsider HW",
+            }),
+          },
+        }
+      )
+    ).body as { accessToken: string };
+    assert.ok(outsiderToken.accessToken);
+
+    let asyncPresignStarted = false;
+    const asyncAuthStore: MemoraStore = {
+      ...testStore,
+      findOrCreateUserByIdentity: testStore.findOrCreateUserByIdentity.bind(testStore),
+      createSpace: testStore.createSpace.bind(testStore),
+      getUserSpaces: testStore.getUserSpaces.bind(testStore),
+      joinSharedSpaceByInviteCode: testStore.joinSharedSpaceByInviteCode.bind(testStore),
+      upsertMemory: testStore.upsertMemory.bind(testStore),
+      registerAsset: testStore.registerAsset.bind(testStore),
+      createMemoryLink: testStore.createMemoryLink.bind(testStore),
+      syncSpaceChanges: testStore.syncSpaceChanges.bind(testStore),
+      registerDevicePushToken: testStore.registerDevicePushToken.bind(testStore),
+      computeContextRecommendations: testStore.computeContextRecommendations.bind(testStore),
+      listAccessibleMemories: testStore.listAccessibleMemories.bind(testStore),
+      getAccessibleMemoryDetail: testStore.getAccessibleMemoryDetail.bind(testStore),
+      deleteAccount: testStore.deleteAccount.bind(testStore),
+      assertSpaceRole: async (spaceId, uid, roles) => {
+        await new Promise((r) => setTimeout(r, 5));
+        return testStore.assertSpaceRole(spaceId, uid, roles);
+      },
+    };
+
+    // Async store starts presign concurrently, yet non-member still receives 403 FORBIDDEN_SPACE_ACCESS (never 400)
+    const unauthPresign = await routeRequest(
+      {
+        method: "POST",
+        path: "/v1/assets/presign-upload",
+        query: new URLSearchParams(),
+        headers: { authorization: `Bearer ${outsiderToken.accessToken}` },
+        body: {
+          spaceId: alice.defaultSpace.spaceId,
+          mimeType: "image/svg+xml",
+          byteSize: -5,
+          sha256: "abc",
+        },
+      },
+      {
+        store: asyncAuthStore,
+        storage: {
+          createPresignedUploadUrl: async () => {
+            asyncPresignStarted = true;
+            throw new Error("UNSUPPORTED_MIME_TYPE");
+          },
+        },
+      }
+    );
+    assert.equal(asyncPresignStarted, true);
+    assert.equal(unauthPresign.status, 403);
+    assert.deepEqual(unauthPresign.body, { error: "FORBIDDEN_SPACE_ACCESS" });
+    void outsider;
+
+    // Pluggable media cover and POI adapters work via Lambda handler
+    const coverRes = await handler(
+      {
+        rawPath: "/v1/media/cover",
+        rawQueryString: "key=spaces/web-covers/photo_mock.webp",
+        requestContext: { http: { method: "GET" } },
+      },
+      {
+        store: testStore,
+        storage: {
+          readWebCover: async (key) => ({
+            base64: Buffer.from(`binary:${key}`).toString("base64"),
+            contentType: "image/webp",
+          }),
+        },
+      }
+    );
+    assert.equal(coverRes.statusCode, 200);
+    assert.equal(coverRes.isBase64Encoded, true);
+    assert.equal(coverRes.headers["Content-Type"], "image/webp");
+    assert.equal(coverRes.headers["X-Content-Type-Options"], "nosniff");
   });
 });

@@ -1,4 +1,12 @@
 import {
+  DEFAULT_DAILY_PUSH_CAP,
+  DEFAULT_RECOMMENDATION_LIMIT,
+  EARTH_RADIUS_METERS,
+  GEOFENCE_DEFAULT_RADIUS_M,
+  MAX_DAILY_PUSH_CAP,
+  MAX_RECOMMENDATION_LIMIT,
+} from "../config/constants.js";
+import {
   isMemoryTemporalExpired,
   resolveTemporalEvent,
 } from "../services/temporal-resolver.js";
@@ -21,20 +29,21 @@ export const DEFAULT_UNNAMED_SPACE_NAME = "未命名空间";
 export const SHARED_SPACE_MAX_MEMBERS = 20;
 export const INVITE_CODE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
+const UNMEASURED_DISTANCE_FALLBACK = 999_999;
+
 export function haversineMeters(
   lat1: number,
   lon1: number,
   lat2: number,
   lon2: number
 ): number {
-  const R = 6371000;
   const toRad = (deg: number) => (deg * Math.PI) / 180;
   const dLat = toRad(lat2 - lat1);
   const dLon = toRad(lon2 - lon1);
   const a =
     Math.sin(dLat / 2) ** 2 +
     Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
-  return Math.round(2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)));
+  return Math.round(2 * EARTH_RADIUS_METERS * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)));
 }
 
 export function parseJsonOrNull<T>(raw: string | null | undefined): T | null {
@@ -163,23 +172,28 @@ export function normalizePushTokenInput(input: RegisterDevicePushTokenInput): {
     deviceId,
     pushToken,
     proactivePushEnabled: input.proactivePushEnabled !== false,
-    dailyPushCap: clampInt(input.dailyPushCap, 3, 0, 5),
+    dailyPushCap: clampInt(input.dailyPushCap, DEFAULT_DAILY_PUSH_CAP, 0, MAX_DAILY_PUSH_CAP),
   };
 }
 
 export function rankContextRecommendations(
   memories: Iterable<MemoryRecord>,
-  input: ContextRecommendationInput
+  input: ContextRecommendationInput,
+  nowMs = Date.now()
 ): ContextRecommendationItem[] {
   const results: ContextRecommendationItem[] = [];
-  const maxItems = clampInt(input.limit, 3, 1, 10);
+  const maxItems = clampInt(
+    input.limit,
+    DEFAULT_RECOMMENDATION_LIMIT,
+    1,
+    MAX_RECOMMENDATION_LIMIT
+  );
   const hasInputCoords =
     typeof input.latitude === "number" &&
     Number.isFinite(input.latitude) &&
     typeof input.longitude === "number" &&
     Number.isFinite(input.longitude);
 
-  const nowMs = Date.now();
   for (const mem of memories) {
     if (mem.lifecycle !== "active" && mem.lifecycle !== "temp") {
       continue;
@@ -206,7 +220,7 @@ export function rankContextRecommendations(
           loc.latitude,
           loc.longitude
         );
-        if (distanceMeters <= (loc.geofenceRadiusMeters ?? 500)) {
+        if (distanceMeters <= (loc.geofenceRadiusMeters ?? GEOFENCE_DEFAULT_RADIUS_M)) {
           matched = true;
         }
       } else if (
@@ -249,7 +263,10 @@ export function rankContextRecommendations(
     if (a.triggerType !== b.triggerType) {
       return a.triggerType === "geofence" ? -1 : 1;
     }
-    return (a.distanceMeters ?? 999999) - (b.distanceMeters ?? 999999);
+    return (
+      (a.distanceMeters ?? UNMEASURED_DISTANCE_FALLBACK) -
+      (b.distanceMeters ?? UNMEASURED_DISTANCE_FALLBACK)
+    );
   });
 
   return results.slice(0, maxItems);
