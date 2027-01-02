@@ -8,10 +8,11 @@
 [![Build & Release Memora Server](https://github.com/TimeEternal/memora-server/actions/workflows/build.yml/badge.svg)](https://github.com/TimeEternal/memora-server/actions/workflows/build.yml)
 [![TypeScript](https://img.shields.io/badge/TypeScript-Node.js%2022-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![AWS Serverless](https://img.shields.io/badge/AWS-Lambda%20%2B%20Aurora%20DSQL%20%2B%20S3-FF9900?logo=amazonwebservices&logoColor=white)](https://aws.amazon.com/)
-[![Companion Client](https://img.shields.io/badge/Client-memora--harmony-0A59F7?logo=harmonyos&logoColor=white)](https://github.com/TimeEternal/memora-harmony)
+[![Companion Clients](https://img.shields.io/badge/Clients-HarmonyOS%207.0%2B%20%26%20Android%208.0%2B-0A59F7)](https://github.com/TimeEternal/memora-harmony)
+[![Unit Tests](https://img.shields.io/badge/Tests-74%20passed%20(24%20suites)-2EA043)](#核心工程架构与测试保障)
 
 **随手一拾，随时可忆。**  
-拾忆（Memora）的 TypeScript + AWS Serverless 后端独立仓库，为原生鸿蒙客户端 [`memora-harmony`](https://github.com/TimeEternal/memora-harmony)（仅支持 **HarmonyOS 7.0+ / API 26**）提供多模态意图理解、EXIF 景点地标解析、双层组织同步、私有 S3 媒体代理与身份认证能力。
+拾忆（Memora）的 TypeScript + AWS Serverless 后端独立仓库，为同仓双原生客户端 [`memora-harmony`](https://github.com/TimeEternal/memora-harmony)（同时支持 **HarmonyOS 7.0+ / API 26** 与 **Android 8.0+ / API 26+**）提供多模态意图理解、零依赖二进制 EXIF/SOFn 图像头与景点地标解析、12 类记忆卡片声明式抽取、双层组织增量同步、混合检索、只读 MCP 接口、私有 S3 媒体代理与身份认证能力。
 
 ---
 
@@ -42,13 +43,33 @@
   <img src="./docs/architecture.jpg" width="100%" alt="Memora 拾忆 AWS Serverless 与多模态 AI 架构图" />
 </p>
 
+```mermaid
+flowchart TD
+  Clients["memora-harmony 双原生客户端 (HarmonyOS 7.0+ / Android 8.0+)"] --> Gateway["API Gateway HTTP API / Node.js 22 HTTP"]
+  Agents["个人 AI Agent (JSON-RPC 2.0 只读 MCP)"] --> Gateway
+  Gateway --> Router["routeRequest 双模路由 (可插拔 RouteDeps 接缝)"]
+
+  Router --> Auth["AuthService (华为 Account Kit / SMS OTP / JWT 热缓存)"]
+  Router --> AiPipe["6 级免费多模态 VL 容灾链路 + 12 类记忆注册表"]
+  Router --> GeoMedia["PoiResolverAdapter (~11m 网格缓存) + 实景图 S3 短链代理"]
+  Router --> SearchMcp["抗 OCR 空格折叠检索 + Int8VectorIndex 最小堆向量预筛 + 只读 MCP"]
+  Router --> SyncStore["MemoraStore (DsqlStore / PrototypeStore 两阶段附件事务同步)"]
+
+  AiPipe --> ExifParser["零依赖 64 KB 前缀二进制 EXIF / SOFn 图像头解析器"]
+  GeoMedia --> WarmCache["LruTtlCache (字节权重上限 + Singleflight 并发合并)"]
+  Auth --> WarmCache
+  SyncStore --> Dsql["Amazon Aurora DSQL (DsqlClientFactory + IAM 令牌缓存与 28P01 自愈)"]
+  SyncStore --> PrivateS3["私有 Amazon S3 (SigV4 预签名直传/读取 + 批量清理)"]
+  GeoMedia --> PrivateS3
+```
+
 ---
 
 ## 快速上手与配置教程
 
 ### 第一步：本地 3 分钟极速启动（无需 AWS 账号即可体验）
 
-当未配置 `DSQL_CLUSTER_ENDPOINT` 时，服务端会自动启用内存存储模式，方便本地直接跑通全套 API 与 AI 能力：
+当未配置 `DSQL_CLUSTER_ENDPOINT` 时，服务端会自动启用内存存储模式（`PrototypeStore`），方便本地直接跑通全套 API、增量同步与 AI 能力：
 
 ```bash
 git clone https://github.com/TimeEternal/memora-server.git
@@ -57,19 +78,21 @@ npm install
 cp .env.example .env
 ```
 
-编辑 `.env`（**至少配置 1 个下方免费 AI 平台的 Key 即可启用多模态能力**），然后启动：
+编辑 `.env`（**至少配置 1 个下方免费 AI 平台的 Key 即可启用多模态能力**），然后运行：
 
 ```bash
-npm run dev       # 启动本地开发服务：http://localhost:8787
-npm run test:ai   # 烟测多模态 / 文本结构化抽取链路
-npm run build     # TypeScript 编译检查
+npm run dev         # 启动本地开发服务：http://localhost:8787
+npm test            # 运行全部单元测试（24 个测试套件 / 74 项用例，零外部网络依赖）
+npm run typecheck   # TypeScript 严格类型检查（tsc --noEmit）
+npm run test:ai     # 烟测多模态 / 文本结构化抽取链路
+npm run build       # TypeScript 编译检查并输出至 dist/
 ```
 
 ---
 
 ### 第二步：配置免费多模态 AI 容灾链路
 
-`memora-server` 内置了 **6 级按能力评分从高到低的 100% 多模态 VL 容灾链路**（见 [`src/services/ai.openrouter.ts`](src/services/ai.openrouter.ts)）。当高优先级模型触发限流或超时，系统会自动无缝降级到下一级模型：
+`memora-server` 内置了 **6 级按能力评分从高到低的 100% 多模态 VL 容灾链路**（见 [`src/services/ai.openrouter.ts`](src/services/ai.openrouter.ts) 与 [`src/services/ai/cascade.ts`](src/services/ai/cascade.ts)）。当高优先级模型触发限流或超时，系统会自动无缝降级到下一级模型：
 
 | 容灾顺位 | 平台 | 模型 | 对应环境变量 | 申请 Key 入口 |
 | :---: | :--- | :--- | :--- | :--- |
@@ -107,14 +130,14 @@ ZHIPU_API_KEY=<your-zhipu-api-key>
    - 保持 **Block all public access（阻止所有公开访问）** 开启，启用服务端加密 `SSE-S3 (AES256)`，记下 Bucket 名称填入 `AWS_S3_BUCKET`。
 2. **创建 Amazon Aurora DSQL 集群并初始化表结构**：
    - 创建集群后获取端点 `<cluster-id>.dsql.<region>.on.aws`，填入 `DSQL_CLUSTER_ENDPOINT`；
-   - 执行 [`sql/001_init.sql`](sql/001_init.sql) 或运行迁移脚本 `npx tsx src/scripts/migrate-dsql.ts` 创建全部核心表与索引。
+   - 执行 [`sql/001_init.sql`](sql/001_init.sql) 或运行迁移脚本 `npx tsx src/scripts/migrate-dsql.ts` 创建全部核心表与异步二级索引。
 3. **部署 AWS Lambda（Node.js 22）与 HTTP API Gateway**：
    - 从本仓库 **[Releases](https://github.com/TimeEternal/memora-server/releases)** 下载最新 `Memora-Server-lambda-bundle.zip`（或本地 `npm run build` 后打包 `dist/`、`node_modules/`、`package.json`）；
    - 创建 `nodejs22.x` Lambda 函数（推荐 512MB 内存、30s 超时，Handler 为 `dist/index.handler`），为执行角色授予上述 S3 读写权限与 Aurora DSQL 连接权限；
    - 绑定一个 **Amazon API Gateway (HTTP API)** 并将 `$default` 路由指向该 Lambda，将生成的网关域名填入 Lambda 环境变量 **`PUBLIC_API_BASE_URL`**（用于生成 `/v1/media/cover` 短链）；
    - 按下方 Secrets 清单补齐 `JWT_SECRET` 与 AI 平台 Key。
-4. **对接鸿蒙客户端**：
-   - 将你的 API Gateway 地址填入 [`memora-harmony`](https://github.com/TimeEternal/memora-harmony) 的 `.env.local`（或 GitHub Secret `MEMORA_SERVER_BASE_URL`）后编译安装即可连通。
+4. **对接跨端客户端（HarmonyOS 7.0+ & Android 8.0+）**：
+   - 将你的 API Gateway 地址填入 [`memora-harmony`](https://github.com/TimeEternal/memora-harmony)（鸿蒙端 `.env.local` 或 Android 端 `MEMORA_SERVER_BASE_URL` 构建配置 / GitHub Secret `MEMORA_SERVER_BASE_URL`）后编译安装即可连通。
 
 ---
 
@@ -137,59 +160,105 @@ curl -X POST "<API_BASE>/v1/geo/resolve-poi" \
   -d '{"latitude":30.2314,"longitude":120.1489,"rawAddress":"西湖区南山路15号"}'
 ```
 
-完整接口定义请查看 [`docs/openapi.yaml`](docs/openapi.yaml)。
+完整 OpenAPI 3.1 接口契约请查看 [`docs/openapi.yaml`](docs/openapi.yaml)。
 
 ---
 
 ## 核心能力与职责边界
 
-1. **多模态 AI 接口**：
-   - `POST /v1/ai/route-intent`：语音语义存/问分流与防幻觉记忆召回排序；
-   - `POST /v1/ai/enrich-motivation`：动机抽取、近期记忆关联与 Bing Photo-Only 实景图匹配（自动过滤品牌 Logo 并镜像至私有 S3）；
-   - `POST /v1/ai/analyze-photo`：融合照片压缩像素 + EXIF 地标 + EXIF 拍摄时间 + 端侧 OCR + 语音口述的多模态深度理解。
+1. **多模态 AI 接口与 12 类记忆卡片体系**：
+   - 统一覆盖 `coupon`（优惠券）、`dining`（探店美食）、`parking`（停车车位）、`pickup`（快递取件）、`travel`（旅游攻略）、`medical`（就医复查）、`ticket`（演出门票）、`recipe`（下厨菜谱）、`reference`（装修买前参考）、`notice`（通知待办）、`order`（购物售后）、`other`（随手记事）共 **12 类记忆卡片**；
+   - `POST /v1/ai/route-intent`：语音语义存/问分流（兼容 `voiceText` 与 `utterance`）与防幻觉记忆 ID 白名单召回排序；
+   - `POST /v1/ai/enrich-motivation`：动机抽取、近期记忆关联与 Bing Photo-Only / Wikimedia 实景图并行匹配（二进制魔数与尺寸过滤品牌 Logo/窄图并镜像至私有 S3）；
+   - `POST /v1/ai/analyze-photo`：融合照片像素 + 零依赖 64 KB 有界前缀 EXIF（拍摄时间 + GPS 自动转景点地标）+ 端侧 OCR + 语音口述的多模态深度理解；
+   - `POST /v1/ai/free-extract`（需 Bearer JWT）：仅基于端侧 OCR 文本与用户备注的结构化候选字段抽取（不上传原图）。
 2. **地理与媒体代理**：
-   - `POST /v1/geo/resolve-poi`：基于中文维基地理检索 + Nominatim 兜底，将原始门牌号升级为真实景点/地标名称；
-   - `GET /v1/media/cover?key=...`：私有 S3 封面图短链接二进制代理（路径正则白名单防穿越 + `Cache-Control` 缓存）。
-3. **认证与双层组织同步**：
-   - 华为 `Account Kit` `authorizationCode` 验签换码 + 手机验证码登录 + JWT 轮换；
-   - 人际空间（`spaces` / `space_members`）与内容记忆串（`memories.thread_id` / `memory_links`）增量同步。
+   - `POST /v1/geo/resolve-poi`：基于中文维基地理检索 + Nominatim 反向地理编码并发兜底，将原始门牌号升级为真实景点/地标名称，并在热实例内按 ~11m 坐标网格缓存；
+   - `GET /v1/media/cover?key=...`：私有 S3 封面图短链接二进制代理（路径正则白名单防穿越 + `LruTtlCache` 字节预算缓存 + `Cache-Control` / `nosniff` 响应头）。
+3. **认证、两阶段附件注册与双层组织增量同步**：
+   - 华为 `Account Kit` `authorizationCode` 验签换码 + 手机验证码登录 + Refresh Token 轮换吊销 + 自助销户（`DELETE /v1/account` 批量清理元数据与私有 S3 对象）；
+   - 人际空间（`spaces` / `space_members`）与内容记忆串（`memories.thread_id` / `memory_links`）双层组织；
+   - 两阶段附件同步（`POST /v1/assets/presign-upload` 直传 S3 后调用 `POST /v1/assets` 注册附件元数据与图像 `width` / `height`），事务内同步递增父记忆 `sync_version`，配合 `GET /v1/sync` 游标实现按需增量拉取；
+   - 设备推送令牌注册（`POST /v1/devices/push-token`）与基于地理围栏 + 临期提醒的情境召回（`POST /v1/recommendations/context`）。
+
+---
+
+## 核心工程架构与测试保障
+
+- **声明式 12 类记忆卡片注册表**（[`src/domain/memory-categories.ts`](src/domain/memory-categories.ts)）：以 `MEMORY_CATEGORY_SPECS` 单一数据源集中定义 12 类卡片的标准 ID（`MemoryCategory`）、中英文搜索前缀别名、关键词快速推断优先级、默认动机标签与实景搜图后缀，并通过 `MEMORY_CATEGORY_PROMPT_UNION` 自动插值到全部 AI 提示词（[`src/services/ai/prompts.ts`](src/services/ai/prompts.ts)），新增卡片类型无需跨模块散弹修改。
+- **零依赖二进制 EXIF / SOFn 图像头解析器**（[`src/utils/image-metadata.ts`](src/utils/image-metadata.ts)）：`inspectBase64ImageHeader` 与 `parseImageMetadata` 仅解码前 64 KB Base64 前缀即可识别 PNG（`IHDR`）、WebP（`VP8 ` / `VP8L` / `VP8X`）、HEIC/AVIF（`ftyp`）与 JPEG（`APP1` TIFF EXIF 相机型号、拍摄时间戳、GPS 度分秒有理数坐标及 `SOFn` 帧尺寸），并在缩略图场景下以真实 `SOFn` 帧宽高覆盖陈旧的 EXIF `0xA002` / `0xA003` 尺寸标签。
+- **热实例字节预算 `LruTtlCache` 与 Singleflight 并发合并**（[`src/utils/lru-cache.ts`](src/utils/lru-cache.ts)）：提供 `O(1)` 读写、条目数与字节权重双上限（`maxEntries` / `maxWeight`）、无后台定时器的惰性 TTL 淘汰（兼容 AWS Lambda 实例冻结/解冻）以及 `getOrLoad()` 并发未命中合并，统一支撑 POI ~11m 坐标网格缓存、S3 实景封面二进制缓存（`readWebCoverFromS3`）、Aurora DSQL IAM 鉴权令牌缓存与 Access JWT 验签缓存。
+- **`Int8VectorIndex` 二阶段最小堆向量检索**（[`src/services/search/vector-cache.ts`](src/services/search/vector-cache.ts)）：第一阶段结合空间、分类与生命周期过滤，在内存占用缩小 4 倍的对称 `Int8Array` 量化镜像上通过有界 Top-K 二叉最小堆（`O(N + K log K)` 动态阈值抬升）快速初筛；第二阶段使用精确 `Float32Array` 余弦相似度重排与峰值相对截断，并提供 `blendVectors` 图文混合向量加权。
+- **两阶段附件事务 `sync_version` 递增与 DSQL 自愈**（[`src/store/dsql.store.ts`](src/store/dsql.store.ts)、[`src/store/dsql.mappers.ts`](src/store/dsql.mappers.ts)）：`DsqlStore.registerAsset` 与 `PrototypeStore.registerAsset` 在写入附件时事务性递增父记忆 `sync_version`，确保 `POST /v1/memories` → S3 直传 → `POST /v1/assets` 两步上传能被增量 `GET /v1/sync` 精准捕获，且在无记忆变更时完全跳过 `assets` 表扫描；同时通过纯函数行映射保留附件 `width` / `height`，并在遇到 PostgreSQL `28P01` / `28000` 令牌过期时自动旁路刷新 IAM 令牌单次重连（重连失败时安全关闭双端连接）。
+- **可插拔适配器接缝与确定性单测闭环**（`24` 个测试套件 / `74` 项单元测试）：路由层通过 `RouteDeps`（[`src/routes/types.ts`](src/routes/types.ts)）解耦存储、S3 媒体、AI、认证与 POI 解析器（`PoiResolverAdapter` / `LandmarkProvider` / `ReverseGeocodeProvider`，见 [`src/services/poi.service.ts`](src/services/poi.service.ts)），持久层通过 `DsqlClientFactory`（[`src/store/dsql.store.ts`](src/store/dsql.store.ts)）解耦底层数据库连接。全仓 [`tests/`](tests) 下共 **24 个测试套件、74 项单元测试**，无需真实 AWS 资源或外网请求即可在 ~2 秒内完成全量回归验证。
+
+---
+
+## 混合检索与只读 MCP 接口
+
+除了常规同步与 AI 接口外，`memora-server` 还提供面向记忆召回与个人 AI Agent 集成的只读能力：
+
+- **`GET /v1/memories/search?q=<query>&spaceId=<id>&includeArchived=<bool>&limit=<n>`**（需 Bearer JWT）：
+  - **抗 OCR 空格折叠**：自动忽略相邻汉字之间被 OCR 误插入的空白，并返回可 1:1 映射回原文坐标的高亮区间 `highlights` 与居中摘要 `excerpt`；
+  - **行内与自然语言筛选**：支持全部 12 类记忆中英文前缀别名（如 `券:`、`探店:`、`停车:`、`取件:`、`攻略:`、`复查:`、`门票:`、`菜谱:`、`参考:`、`通知:`、`订单:` 等）、`in:<空间名>`、`today`/`yesterday`/`7d`/`30d`/`上周`/`上个月`/`去年`、`archived:` 以及冲突条件短路检测；
+  - **拼音与分层排序**：内置轻量独立实现的拼音全拼 / 首字母 / 前缀 / 多音字匹配，按「标题与备注 > 位置与标签凭证 > OCR 正文 > 拼音」分层排序，已归档记忆自动沉底降权，同层内结合 Frecency 时间衰减频次排序；
+  - **向量预筛组件**：提供 `Int8VectorIndex`（[`src/services/search/vector-cache.ts`](src/services/search/vector-cache.ts)）支持 `int8` 量化最小堆预筛 + `float32` 精确 cosine 复算与图文混合向量加权。
+- **`POST /v1/mcp`**（需 Bearer JWT，JSON-RPC 2.0，严格只读）：
+  - 基于声明式只读工具表 `MCP_READ_ONLY_TOOLS`（[`src/routes/mcp.routes.ts`](src/routes/mcp.routes.ts)）暴露 4 个只读工具：`search_memories`、`get_memory_detail`、`list_upcoming_deadlines`、`list_spaces`；
+  - 严格按 `space_members` 鉴权隔离，排除已删除与 `local_only` 私密记录，支持 `2024-11-05` / `2025-03-26` / `2025-06-18` 协议版本协商。
 
 ---
 
 ## 目录结构
 
 ```text
-src/
-├── config/
-│   ├── constants.ts             # HTTP 头、分页上限、S3/DSQL 超时与地理围栏命名常量
-│   └── env.ts                   # 环境变量集中加载（无硬编码密钥与线上域名）
-├── domain/
-│   └── memory-categories.ts     # 12 类记忆卡片声明式策略注册表（别名、分类推断、实景后缀）
-├── index.ts                     # HTTP / AWS Lambda 双模入口路由
-├── routes/                      # 模块化路由与可插拔依赖适配器（Auth / Workspace / AI-Geo / MCP）
-├── services/
-│   ├── ai/                      # 6 级多模态 VL 容灾声明式策略、响应解析与防幻觉校验
-│   ├── ai.openrouter.ts         # 意图路由、动机增强、EXIF 自动补全与多模态看图编排
-│   ├── auth.service.ts          # 华为 OAuth / SMS OTP / JWT 认证与热实例验签缓存
-│   ├── aws-clients.ts           # S3 单例与 Aurora DSQL IAM 令牌 TTL 缓存
-│   ├── poi.service.ts           # EXIF 坐标转景点/地标解析服务（可插拔数据源 + 网格 LRU 缓存）
-│   ├── s3.service.ts            # 私有 S3 预签名上传/读取与并发批量清理服务
-│   ├── search/                  # 抗 OCR 空格折叠检索、拼音匹配与 Int8 量化最小堆向量预筛
-│   ├── temporal-resolver.ts     # 相对时间词转绝对 ISO-8601 时间戳解析器
-│   └── web-image.service.ts     # 实景配图检索、二进制魔数/尺寸校验、S3 镜像与短链缓存代理
-├── store/
-│   ├── dsql.mappers.ts          # Aurora DSQL 行记录到领域模型的纯函数映射器
-│   ├── dsql.store.ts            # Amazon Aurora DSQL 持久化实现（批量删除与按需增量同步）
-│   └── memory.store.ts          # 本地内存回退存储（无数据库时用于本地开发）
-├── utils/
-│   ├── errors.ts                # 表驱动 HTTP 错误码映射与异常脱敏
-│   ├── http.ts                  # 带 AbortController 超时控制的 HTTP 工具
-│   ├── image-metadata.ts        # 零依赖有界前缀图像魔数、尺寸与 JPEG/TIFF EXIF 解析器
-│   ├── lru-cache.ts             # 带字节预算与 Singleflight 并发合并的 O(1) LRU+TTL 缓存
-│   └── validation.ts            # 输入校验与防路径穿越守卫
-└── scripts/
-    ├── migrate-dsql.ts          # Aurora DSQL 表与异步索引迁移脚本
-    └── test-openrouter.ts       # AI 提取接口本地烟测脚本
+├── docs/
+│   ├── architecture.jpg         # AWS Serverless 与多模态 AI 系统架构图
+│   ├── icon.png                 # 服务图标
+│   └── openapi.yaml             # OpenAPI 3.1 完整接口与领域模型契约
+├── sql/
+│   └── 001_init.sql             # Amazon Aurora DSQL 核心表与 ASYNC 索引定义
+├── src/
+│   ├── config/
+│   │   ├── constants.ts         # HTTP 头、分页上限、S3/DSQL 超时与地理围栏命名常量
+│   │   └── env.ts               # 环境变量集中加载（无硬编码密钥与线上域名）
+│   ├── domain/
+│   │   └── memory-categories.ts # 12 类记忆卡片声明式策略注册表（别名、分类推断、实景后缀）
+│   ├── index.ts                 # Node.js HTTP / AWS Lambda 双模入口路由（routeRequest / handler）
+│   ├── routes/
+│   │   ├── ai-geo.routes.ts     # 多模态看图、意图分流、动机增强、景点 POI 与封面短链代理
+│   │   ├── auth.routes.ts       # 华为 Account Kit 登录、SMS OTP 与 JWT 刷新轮换
+│   │   ├── mcp.routes.ts        # JSON-RPC 2.0 声明式只读远程 MCP 服务端
+│   │   ├── types.ts             # RouteDeps 及存储/AI/POI/认证可插拔适配器契约
+│   │   └── workspace.routes.ts  # 空间协作、S3 预签名、记忆与附件注册、混合检索及增量同步
+│   ├── services/
+│   │   ├── ai/                  # 6 级多模态 VL 容灾声明式策略、提示词模板与防幻觉解析
+│   │   ├── ai.openrouter.ts     # 意图路由、动机增强、EXIF 自动注入与多模态看图编排
+│   │   ├── auth.service.ts      # 华为 OAuth / SMS OTP / JWT 认证与热实例验签缓存
+│   │   ├── aws-clients.ts       # S3 单例与 Aurora DSQL IAM 令牌并发合并缓存
+│   │   ├── poi.service.ts       # EXIF 坐标转景点/地标解析（可插拔数据源 + ~11m 网格 LRU 缓存）
+│   │   ├── s3.service.ts        # 私有 S3 预签名上传/读取与 1000 键分批并发清理
+│   │   ├── search/              # 抗 OCR 空格折叠检索、拼音匹配与 Int8VectorIndex 最小堆预筛
+│   │   ├── temporal-resolver.ts # 相对时间词转绝对 ISO-8601 时间戳解析器
+│   │   └── web-image.service.ts # 实景配图检索、二进制魔数/尺寸校验、S3 镜像与短链缓存代理
+│   ├── store/
+│   │   ├── dsql.mappers.ts      # Aurora DSQL 行记录到领域模型的纯函数映射器（含宽高映射）
+│   │   ├── dsql.store.ts        # Aurora DSQL 持久化实现（DsqlClientFactory、两阶段同步与 28P01 自愈）
+│   │   ├── memory.store.ts      # 本地内存回退存储 PrototypeStore（无数据库时用于本地开发与测试）
+│   │   ├── store.interface.ts   # MemoraStore 统一存储抽象接口
+│   │   └── store.utils.ts       # 单调递增版本号、Haversine 距离与情境推荐排序纯函数
+│   ├── types/
+│   │   └── domain.ts            # 核心领域实体与联合类型定义
+│   ├── utils/
+│   │   ├── errors.ts            # 表驱动 HTTP 错误码映射与未知异常脱敏
+│   │   ├── http.ts              # 带 AbortController 超时控制的 HTTP 工具
+│   │   ├── image-metadata.ts    # 零依赖 64 KB 有界前缀图像魔数、SOFn 尺寸与 EXIF 解析器
+│   │   ├── lru-cache.ts         # 带字节权重预算与 Singleflight 并发合并的 O(1) LruTtlCache
+│   │   └── validation.ts        # 输入校验、坐标边界守卫与防路径穿越检查
+│   └── scripts/
+│       ├── migrate-dsql.ts      # Aurora DSQL 表与异步索引迁移脚本
+│       └── test-openrouter.ts   # AI 提取接口本地烟测脚本
+└── tests/                       # 12 个测试文件（24 个测试套件 / 74 项单元测试）
 ```
 
 ---
@@ -197,7 +266,7 @@ src/
 ## CI/CD 与 GitHub Secrets 配置
 
 仓库已配置 **GitHub Actions + git-cliff**（见 [`.github/workflows/build.yml`](.github/workflows/build.yml)）：
-- 每次 PR / 推送均自动执行 `npm ci` + `npm run build` 校验并打包 `Memora-Server-lambda-bundle.zip`；
+- 每次 PR / 推送均自动执行 `npm ci` + `npm run build`（及 `npm test` 本地可复现校验）并打包 `Memora-Server-lambda-bundle.zip`；
 - 推送 `main` 更新滚动 `latest` Release，推送 `v*` 标签自动生成 `git-cliff` 中文更新日志并发布正式 Release；
 - 若配置了 AWS OIDC 角色（`AWS_ROLE_TO_ASSUME`）或 IAM 凭证，推送 `main` 时会自动部署 Lambda 代码并同步全部运行时环境变量。
 
@@ -218,21 +287,6 @@ Fork 后在 **Settings → Secrets and variables → Actions** 中配置以下 S
 | `HUAWEI_CLIENT_SECRET` | 可选（华为登录） | 华为 AGC OAuth Client Secret |
 | `AWS_ROLE_TO_ASSUME` | 可选（自动部署） | GitHub OIDC 扮演的 AWS IAM Role ARN（推荐，免长期 AK/SK） |
 | `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | 可选（自动部署） | 若未使用 OIDC，可配置具备 Lambda 更新权限的 IAM 凭证 |
-
----
-
-## 混合检索与只读 MCP 接口
-
-除了常规同步与 AI 接口外，`memora-server` 还提供面向记忆召回与个人 AI Agent 集成的只读能力：
-
-- **`GET /v1/memories/search?q=<query>&spaceId=<id>&includeArchived=<bool>&limit=<n>`**（需 Bearer JWT）：
-  - **抗 OCR 空格折叠**：自动忽略相邻汉字之间被 OCR 误插入的空白，并返回可 1:1 映射回原文坐标的高亮区间 `highlights` 与居中摘要 `excerpt`；
-  - **行内与自然语言筛选**：支持 `券:`/`探店:`/`停车:`/`取件:`/`通知:`/`订单:`、`in:<空间名>`、`today`/`yesterday`/`7d`/`30d`/`上周`/`上个月`/`去年`、`archived:` 以及冲突条件短路检测；
-  - **拼音与分层排序**：内置轻量独立实现的拼音全拼 / 首字母 / 前缀 / 多音字匹配，按「标题与备注 > 位置与标签凭证 > OCR 正文 > 拼音」分层排序，已归档记忆自动沉底降权，同层内结合 Frecency 时间衰减频次排序；
-  - **向量预筛组件**：提供 `Int8VectorIndex`（`src/services/search/vector-cache.ts`）支持 `int8` 量化内存预筛 + `float32` 精确 cosine 复算与图文混合向量加权。
-- **`POST /v1/mcp`**（需 Bearer JWT，JSON-RPC 2.0，严格只读）：
-  - 暴露 4 个只读工具：`search_memories`、`get_memory_detail`、`list_upcoming_deadlines`、`list_spaces`；
-  - 严格按 `space_members` 鉴权隔离，排除已删除与 `local_only` 私密记录，支持 `2024-11-05` / `2025-03-26` / `2025-06-18` 协议版本协商。
 
 ---
 

@@ -1,22 +1,349 @@
 openapi: 3.1.0
 info:
-  title: Memora (拾忆) Prototype API
+  title: Memora (拾忆) Serverless API
   version: 0.3.0
   description: >
-    Contract between memora-harmony (HarmonyOS NEXT client) and memora-server (AWS Serverless backend).
-    BYOK paid LLM requests go directly from the client to user-configured endpoints;
-    this server handles authentication, private S3 presigned media storage, dual-layer organization
-    (spaces/members + memory threads/links), incremental cursor sync, and optional free OpenRouter extraction.
+    Contract between memora-harmony (HarmonyOS 7.0+ / API 26 and Android 8.0+ / API 26+ companion clients),
+    personal MCP AI agents, and memora-server (AWS Serverless backend on Lambda + Aurora DSQL + private S3).
+    BYOK paid LLM requests go directly from clients to user-configured endpoints; this server handles
+    authentication, private S3 presigned media storage, two-step transactional asset registration,
+    dual-layer organization (spaces/members + memory threads/links), incremental cursor sync,
+    OCR-space-tolerant hybrid search, read-only JSON-RPC 2.0 MCP tools, scenic POI resolution,
+    and the 6-tier free multimodal vision-language cascade across all 12 memory categories.
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  schemas:
+    ErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+          example: UNAUTHORIZED
+
+    MemoryCategory:
+      type: string
+      description: Declarative 12-category registry defined in src/domain/memory-categories.ts
+      enum:
+        - coupon
+        - dining
+        - parking
+        - pickup
+        - travel
+        - medical
+        - ticket
+        - recipe
+        - reference
+        - notice
+        - order
+        - other
+
+    MemoryLifecycle:
+      type: string
+      enum:
+        - active
+        - archived
+        - temp
+        - deleted
+
+    SpaceType:
+      type: string
+      enum:
+        - personal
+        - shared
+
+    SpaceRole:
+      type: string
+      enum:
+        - owner
+        - editor
+        - viewer
+
+    SpaceMemberStatus:
+      type: string
+      enum:
+        - active
+        - left
+        - removed
+
+    MemoryRelationType:
+      type: string
+      enum:
+        - supersedes
+        - supplement
+        - same_topic
+
+    MemoryLinkSource:
+      type: string
+      enum:
+        - user
+        - ai_suggested
+
+    AssetAuditStatus:
+      type: string
+      enum:
+        - pending
+        - pass
+        - block
+
+    RecommendationTriggerType:
+      type: string
+      enum:
+        - geofence
+        - deadline
+        - shared_recent
+
+    PoiCategory:
+      type: string
+      enum:
+        - scenic
+        - park
+        - museum
+        - mall
+        - dining
+        - hospital
+        - parking
+        - campus
+        - street
+
+    User:
+      type: object
+      required: [userId, nickname, status, createdAt, updatedAt]
+      properties:
+        userId: { type: string }
+        nickname: { type: string }
+        avatarKey: { type: string }
+        status:
+          type: string
+          enum: [active, deleting]
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+
+    Space:
+      type: object
+      required: [spaceId, ownerId, name, spaceType, syncVersion, isDeleted, createdAt, updatedAt]
+      properties:
+        spaceId: { type: string }
+        ownerId: { type: string }
+        name: { type: string }
+        spaceType: { $ref: "#/components/schemas/SpaceType" }
+        inviteCode: { type: string }
+        inviteExpiresAt: { type: string, format: date-time }
+        syncVersion: { type: integer }
+        isDeleted: { type: boolean }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+
+    SpaceMember:
+      type: object
+      required: [spaceId, userId, role, status, joinedAt, updatedAt]
+      properties:
+        spaceId: { type: string }
+        userId: { type: string }
+        role: { $ref: "#/components/schemas/SpaceRole" }
+        status: { $ref: "#/components/schemas/SpaceMemberStatus" }
+        joinedAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+
+    LocationContext:
+      type: object
+      properties:
+        locationName: { type: [string, "null"] }
+        businessDistrict: { type: [string, "null"] }
+        latitude: { type: [number, "null"], minimum: -90, maximum: 90 }
+        longitude: { type: [number, "null"], minimum: -180, maximum: 180 }
+        geofenceRadiusMeters: { type: integer, default: 500 }
+        geofenceEnabled: { type: boolean, default: false }
+
+    ExtractedFields:
+      type: object
+      properties:
+        title: { type: string }
+        category: { $ref: "#/components/schemas/MemoryCategory" }
+        expiryDate: { type: [string, "null"] }
+        expiryYearConfirmed: { type: boolean }
+        bookingDeadline: { type: [string, "null"] }
+        eventAt: { type: [string, "null"] }
+        remindAt: { type: [string, "null"] }
+        expireArchiveAt: { type: [string, "null"] }
+        actionConditions:
+          type: array
+          items: { type: string }
+        merchantOrPlace: { type: [string, "null"] }
+        phoneNumber: { type: [string, "null"] }
+        pickupOrVoucherCode: { type: [string, "null"] }
+        amountPaid: { type: [string, "null"] }
+        implicitTags:
+          type: array
+          items: { type: string }
+        speculativeVisualTags:
+          type: array
+          items: { type: string }
+        suggestedRemindHint: { type: [string, "null"] }
+        modelSource: { type: string }
+
+    Memory:
+      type: object
+      required: [memoryId, spaceId, creatorId, lifecycle, title, userNote, syncVersion, createdAt, updatedAt]
+      properties:
+        memoryId: { type: string }
+        spaceId: { type: string }
+        threadId: { type: [string, "null"] }
+        creatorId: { type: string }
+        lifecycle: { $ref: "#/components/schemas/MemoryLifecycle" }
+        expireArchiveAt: { type: [string, "null"], format: date-time }
+        title: { type: string }
+        userNote: { type: string }
+        attachedUrl: { type: [string, "null"] }
+        location:
+          oneOf:
+            - { $ref: "#/components/schemas/LocationContext" }
+            - { type: "null" }
+        aiFields:
+          oneOf:
+            - { $ref: "#/components/schemas/ExtractedFields" }
+            - { type: "null" }
+        userFields:
+          oneOf:
+            - { $ref: "#/components/schemas/ExtractedFields" }
+            - { type: "null" }
+        syncVersion: { type: integer }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+
+    Asset:
+      type: object
+      required:
+        - assetId
+        - memoryId
+        - spaceId
+        - sha256
+        - s3OriginalKey
+        - mimeType
+        - byteSize
+        - ocrText
+        - auditStatus
+        - createdAt
+      properties:
+        assetId: { type: string }
+        memoryId: { type: string }
+        spaceId: { type: string }
+        sha256: { type: string }
+        s3OriginalKey: { type: string }
+        s3ThumbKey: { type: [string, "null"] }
+        mimeType: { type: string, example: image/jpeg }
+        byteSize: { type: integer, minimum: 0 }
+        width:
+          type: [integer, "null"]
+          minimum: 1
+          description: Image width in pixels (nullable when unknown)
+        height:
+          type: [integer, "null"]
+          minimum: 1
+          description: Image height in pixels (nullable when unknown)
+        ocrText: { type: string }
+        auditStatus: { $ref: "#/components/schemas/AssetAuditStatus" }
+        capturedAt: { type: [string, "null"], format: date-time }
+        createdAt: { type: string, format: date-time }
+
+    MemoryLink:
+      type: object
+      required:
+        - linkId
+        - spaceId
+        - fromMemoryId
+        - toMemoryId
+        - relationType
+        - source
+        - confirmed
+        - isDeleted
+        - syncVersion
+        - createdAt
+        - updatedAt
+      properties:
+        linkId: { type: string }
+        spaceId: { type: string }
+        fromMemoryId: { type: string }
+        toMemoryId: { type: string }
+        relationType: { $ref: "#/components/schemas/MemoryRelationType" }
+        source: { $ref: "#/components/schemas/MemoryLinkSource" }
+        confirmed: { type: boolean }
+        isDeleted: { type: boolean }
+        syncVersion: { type: integer }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+
+    DevicePushToken:
+      type: object
+      required: [deviceId, userId, pushToken, proactivePushEnabled, dailyPushCap, updatedAt]
+      properties:
+        deviceId: { type: string }
+        userId: { type: string }
+        pushToken: { type: string }
+        proactivePushEnabled: { type: boolean }
+        dailyPushCap: { type: integer }
+        updatedAt: { type: string, format: date-time }
+
+    ContextRecommendationItem:
+      type: object
+      required: [memoryId, spaceId, title, userNote, triggerType, pushTitle, pushBody]
+      properties:
+        memoryId: { type: string }
+        spaceId: { type: string }
+        title: { type: string }
+        userNote: { type: string }
+        triggerType: { $ref: "#/components/schemas/RecommendationTriggerType" }
+        distanceMeters: { type: number }
+        pushTitle: { type: string }
+        pushBody: { type: string }
+
+    PoiCandidate:
+      type: object
+      required: [name, category, distanceMeters, score]
+      properties:
+        name: { type: string }
+        category: { $ref: "#/components/schemas/PoiCategory" }
+        distanceMeters: { type: number }
+        score: { type: number }
+
+    ResolvedPoiResult:
+      type: object
+      required:
+        - poiName
+        - poiCategory
+        - businessDistrict
+        - streetAddress
+        - isLandmark
+        - nearbyCandidates
+        - source
+      properties:
+        poiName: { type: string }
+        poiCategory: { $ref: "#/components/schemas/PoiCategory" }
+        businessDistrict: { type: string }
+        streetAddress: { type: string }
+        isLandmark: { type: boolean }
+        nearbyCandidates:
+          type: array
+          items: { $ref: "#/components/schemas/PoiCandidate" }
+        source: { type: string, example: wikipedia_geo }
+
 paths:
   /health:
     get:
-      summary: Health & prototype capability check
+      summary: Health & active storage/AI capability check
       responses:
         "200":
-          description: Service status
+          description: Service status, storage backend (aurora-dsql or in-memory-prototype), and AI availability
+
   /v1/auth/huawei:
     post:
-      summary: Exchange HarmonyOS Account Kit authorizationCode for Memora JWT pair
+      summary: Exchange Huawei Account Kit authorizationCode for Memora JWT pair
       requestBody:
         required: true
         content:
@@ -27,7 +354,9 @@ paths:
               properties:
                 authorizationCode: { type: string }
       responses:
-        "200": { description: Authenticated user and token pair }
+        "200":
+          description: Authenticated user, defaultSpaceId, and access/refresh JWT pair
+
   /v1/auth/sms/send:
     post:
       summary: Send SMS OTP (60s cooldown)
@@ -41,10 +370,12 @@ paths:
               properties:
                 phone: { type: string, example: "+8613800138000" }
       responses:
-        "200": { description: OTP sent }
+        "200":
+          description: OTP sent status and cooldown metadata
+
   /v1/auth/sms/verify:
     post:
-      summary: Verify SMS OTP and issue JWT pair
+      summary: Verify SMS OTP and issue Memora JWT pair
       requestBody:
         required: true
         content:
@@ -56,54 +387,468 @@ paths:
                 phone: { type: string }
                 code: { type: string }
       responses:
-        "200": { description: Authenticated user and token pair }
+        "200":
+          description: Authenticated user, defaultSpaceId, and access/refresh JWT pair
+
   /v1/auth/refresh:
     post:
-      summary: Rotate refresh token and issue new access token
+      summary: Rotate refresh token, revoke previous jti, and issue new JWT pair
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refreshToken]
+              properties:
+                refreshToken: { type: string }
       responses:
-        "200": { description: New token pair }
+        "200":
+          description: Rotated access and refresh token pair
+
+  /v1/media/cover:
+    get:
+      summary: Binary image proxy for AI-mirrored private S3 web covers (warm-Lambda cached)
+      parameters:
+        - name: key
+          in: query
+          required: true
+          description: Validated private S3 web cover object key
+          schema: { type: string }
+      responses:
+        "200":
+          description: Binary image stream with Cache-Control and X-Content-Type-Options nosniff headers
+        "404":
+          description: Cover image not found
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
+
+  /v1/geo/resolve-poi:
+    post:
+      summary: Upgrade raw GPS coordinates and street address into a scenic spot or landmark (~11m grid cached)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [latitude, longitude]
+              properties:
+                latitude: { type: number, minimum: -90, maximum: 90, example: 30.2314 }
+                longitude: { type: number, minimum: -180, maximum: 180, example: 120.1489 }
+                rawAddress: { type: string, example: 西湖区南山路15号 }
+                rawDistrict: { type: string }
+      responses:
+        "200":
+          description: Resolved landmark POI and nearby candidates
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ResolvedPoiResult" }
+
+  /v1/ai/route-intent:
+    post:
+      summary: Classify voice transcript into SAVE vs ASK intent and rank anti-hallucination memory matches
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                voiceText:
+                  type: string
+                  description: Primary voice transcript (falls back to utterance when omitted)
+                utterance:
+                  type: string
+                  description: Alias for voiceText
+                memories:
+                  type: array
+                  items:
+                    type: object
+                    required: [memoryId, title]
+                    properties:
+                      memoryId: { type: string }
+                      title: { type: string }
+                      userNote: { type: string }
+                      category: { type: string }
+                      locationName: { type: string }
+                      capturedAt: { type: string }
+                      urgencyBadge: { type: string }
+      responses:
+        "200":
+          description: Intent routing decision (save or ask), confidence, answer summary, and matched memory IDs
+
+  /v1/ai/enrich-motivation:
+    post:
+      summary: Extract voice/OCR capture motivation, link recent memory threads, and mirror real-scene cover image to S3
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                voiceText: { type: string }
+                ocrText: { type: string }
+                hasLocalPhoto: { type: boolean, default: false }
+                currentDistrict: { type: string }
+                recentMemories:
+                  type: array
+                  items:
+                    type: object
+                    required: [memoryId, title]
+                    properties:
+                      memoryId: { type: string }
+                      title: { type: string }
+                      category: { $ref: "#/components/schemas/MemoryCategory" }
+                      locationName: { type: string }
+      responses:
+        "200":
+          description: Enriched motivation tags, inferred 12-category classification, thread link suggestion, and cover URL
+
+  /v1/ai/analyze-photo:
+    post:
+      summary: Multimodal 6-tier VL photo understanding with bounded 64 KB binary EXIF/SOFn & GPS landmark auto-enrichment
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [imageBase64]
+              properties:
+                imageBase64:
+                  type: string
+                  description: Base64 image payload or data:image/...;base64,... URI
+                mimeType: { type: string, default: image/jpeg }
+                ocrText: { type: string }
+                userNote: { type: string }
+                locationName: { type: string }
+                photoTakenLabel: { type: string }
+      responses:
+        "200":
+          description: Structured multimodal extraction across the 12 memory categories
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ExtractedFields" }
+
+  /v1/mcp:
+    post:
+      summary: Authenticated, strictly read-only remote MCP endpoint over JSON-RPC 2.0
+      description: >
+        Supports protocol versions 2024-11-05, 2025-03-26, and 2025-06-18 and exposes four read-only tools:
+        search_memories, get_memory_detail, list_upcoming_deadlines, and list_spaces.
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [jsonrpc, method]
+              properties:
+                jsonrpc:
+                  type: string
+                  enum: ["2.0"]
+                id:
+                  type: [string, integer, "null"]
+                method:
+                  type: string
+                  example: tools/list
+                params:
+                  type: object
+      responses:
+        "200":
+          description: JSON-RPC 2.0 result or error envelope
+        "202":
+          description: JSON-RPC 2.0 notification accepted
+        "401":
+          description: Missing or invalid Bearer access JWT
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
+
   /v1/account:
     delete:
-      summary: Self-service account deletion (purges user metadata and S3 assets)
+      summary: Self-service account deletion (purges user metadata, owned spaces, and S3 assets in batches)
+      security:
+        - BearerAuth: []
       responses:
-        "200": { description: Account deleted }
+        "200":
+          description: Account deleted and S3 objects purged
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [deleted, purgedAssets]
+                properties:
+                  deleted: { type: boolean }
+                  purgedAssets: { type: integer }
+
   /v1/spaces:
     get:
       summary: List personal and shared spaces joined by current user
+      security:
+        - BearerAuth: []
       responses:
-        "200": { description: Spaces list }
+        "200":
+          description: Spaces list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [spaces]
+                properties:
+                  spaces:
+                    type: array
+                    items: { $ref: "#/components/schemas/Space" }
     post:
       summary: Create a personal or shared space
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string }
+                spaceType: { $ref: "#/components/schemas/SpaceType" }
       responses:
-        "201": { description: Created space with inviteCode for shared type }
+        "201":
+          description: Created space (includes inviteCode when spaceType is shared)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [space]
+                properties:
+                  space: { $ref: "#/components/schemas/Space" }
+
   /v1/spaces/join:
     post:
       summary: Join a shared space using invite code
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [inviteCode]
+              properties:
+                inviteCode: { type: string }
       responses:
-        "200": { description: Joined space and member role }
+        "200":
+          description: Joined space and member role
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [space, member]
+                properties:
+                  space: { $ref: "#/components/schemas/Space" }
+                  member: { $ref: "#/components/schemas/SpaceMember" }
+
   /v1/assets/presign-upload:
     post:
-      summary: Generate short-lived S3 presigned PUT URL (direct client upload)
+      summary: Generate short-lived S3 presigned PUT URL (concurrent space role check with auth-first precedence)
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [spaceId, byteSize, sha256]
+              properties:
+                spaceId: { type: string }
+                assetId: { type: string }
+                mimeType: { type: string, default: image/jpeg }
+                byteSize: { type: integer, minimum: 1 }
+                sha256: { type: string }
+                kind:
+                  type: string
+                  enum: [original, thumb]
+                  default: original
       responses:
-        "200": { description: Presigned PUT URL and required headers }
+        "200":
+          description: Presigned PUT URL, S3 object key, and required upload headers
+
   /v1/assets/presign-read:
     post:
       summary: Generate short-lived S3 presigned GET URL scoped to space membership
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [spaceId, objectKey]
+              properties:
+                spaceId: { type: string }
+                objectKey: { type: string }
       responses:
-        "200": { description: Presigned GET URL }
+        "200":
+          description: Presigned GET URL
+
+  /v1/assets:
+    post:
+      summary: Register uploaded S3 asset metadata and transactionally bump parent memory syncVersion
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [memoryId, spaceId, sha256, s3OriginalKey, byteSize]
+              properties:
+                assetId: { type: string }
+                memoryId: { type: string }
+                spaceId: { type: string }
+                sha256: { type: string }
+                s3OriginalKey: { type: string }
+                s3ThumbKey: { type: string }
+                mimeType: { type: string, default: image/jpeg }
+                byteSize: { type: integer, minimum: 1 }
+                width:
+                  type: [integer, "null"]
+                  minimum: 1
+                height:
+                  type: [integer, "null"]
+                  minimum: 1
+                ocrText: { type: string }
+                capturedAt: { type: string, format: date-time }
+      responses:
+        "201":
+          description: Registered asset record
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [asset]
+                properties:
+                  asset: { $ref: "#/components/schemas/Asset" }
+
+  /v1/memories/search:
+    get:
+      summary: OCR-space-tolerant hybrid search across accessible memories (inline category/space/time filters + Pinyin)
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: q
+          in: query
+          required: false
+          description: Keywords, Pinyin, and/or inline filters across all 12 categories (e.g. 券:西湖, in:家庭共享, 7d, archived:)
+          schema: { type: string, default: "" }
+        - name: spaceId
+          in: query
+          required: false
+          schema: { type: string }
+        - name: includeArchived
+          in: query
+          required: false
+          schema: { type: boolean, default: false }
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, default: 20, minimum: 1, maximum: 100 }
+      responses:
+        "200":
+          description: Ranked search hits with 1:1 original-offset highlight spans and centered excerpts
+
   /v1/memories:
     post:
-      summary: Upsert memory card (respects userFields override & tombstone guard)
+      summary: Upsert memory card (respects userFields override, IDOR space check, and tombstone guard)
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [spaceId]
+              properties:
+                memoryId: { type: string }
+                spaceId: { type: string }
+                threadId: { type: [string, "null"] }
+                lifecycle: { $ref: "#/components/schemas/MemoryLifecycle" }
+                expireArchiveAt: { type: [string, "null"], format: date-time }
+                title: { type: string }
+                userNote: { type: string }
+                attachedUrl: { type: [string, "null"] }
+                location:
+                  oneOf:
+                    - { $ref: "#/components/schemas/LocationContext" }
+                    - { type: "null" }
+                aiFields:
+                  oneOf:
+                    - { $ref: "#/components/schemas/ExtractedFields" }
+                    - { type: "null" }
+                userFields:
+                  oneOf:
+                    - { $ref: "#/components/schemas/ExtractedFields" }
+                    - { type: "null" }
       responses:
-        "200": { description: Upserted memory }
+        "200":
+          description: Upserted memory card
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [memory]
+                properties:
+                  memory: { $ref: "#/components/schemas/Memory" }
+
   /v1/links:
     post:
-      summary: Create content-level link (supersedes / supplement / same_topic) and thread grouping
+      summary: Create content-level memory link (supersedes / supplement / same_topic) and thread grouping
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [spaceId, fromMemoryId, toMemoryId]
+              properties:
+                spaceId: { type: string }
+                fromMemoryId: { type: string }
+                toMemoryId: { type: string }
+                relationType:
+                  $ref: "#/components/schemas/MemoryRelationType"
+                source:
+                  $ref: "#/components/schemas/MemoryLinkSource"
+                confirmed:
+                  type: boolean
+                  default: true
       responses:
-        "201": { description: Created link }
+        "201":
+          description: Created memory link
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [link]
+                properties:
+                  link: { $ref: "#/components/schemas/MemoryLink" }
+
   /v1/sync:
     get:
-      summary: Incremental cursor sync for a space (memories, assets, links, members)
+      summary: Incremental cursor sync for a space (memories, changed-memory assets, links, active members)
+      security:
+        - BearerAuth: []
       parameters:
         - name: spaceId
           in: query
@@ -111,21 +856,106 @@ paths:
           schema: { type: string }
         - name: cursor
           in: query
-          schema: { type: integer, default: 0 }
+          required: false
+          schema: { type: integer, default: 0, minimum: 0 }
       responses:
-        "200": { description: Delta payload and nextCursor }
+        "200":
+          description: Delta payload and nextCursor
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [nextCursor, memories, assets, links, members]
+                properties:
+                  nextCursor: { type: integer }
+                  memories:
+                    type: array
+                    items: { $ref: "#/components/schemas/Memory" }
+                  assets:
+                    type: array
+                    items: { $ref: "#/components/schemas/Asset" }
+                  links:
+                    type: array
+                    items: { $ref: "#/components/schemas/MemoryLink" }
+                  members:
+                    type: array
+                    items: { $ref: "#/components/schemas/SpaceMember" }
+
   /v1/ai/free-extract:
     post:
-      summary: Prototype optional OpenRouter free-tier extraction from OCR text + user note (no raw image)
+      summary: Authenticated text-only free-tier structured extraction from OCR text and user note (no raw image)
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                ocrText: { type: string }
+                userNote: { type: string }
+                capturedDateIso: { type: string }
       responses:
-        "200": { description: Structured candidate fields }
+        "200":
+          description: Structured candidate fields
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ExtractedFields" }
+
   /v1/devices/push-token:
     post:
-      summary: Register or update HarmonyOS Push Kit token and proactive push cap for current user device
+      summary: Register or update device push token (HarmonyOS Push Kit / Android client) and daily proactive push cap
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [deviceId, pushToken]
+              properties:
+                deviceId: { type: string }
+                pushToken: { type: string }
+                proactivePushEnabled: { type: boolean, default: true }
+                dailyPushCap: { type: integer, default: 3, minimum: 0 }
       responses:
-        "200": { description: Registered push token record }
+        "200":
+          description: Registered device push token record
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [device]
+                properties:
+                  device: { $ref: "#/components/schemas/DevicePushToken" }
+
   /v1/recommendations/context:
     post:
-      summary: Mind-reader contextual recall based on user's current district/GPS coordinates and deadlines
+      summary: Proactive contextual recall based on user's current business district, GPS geofences, and upcoming deadlines
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                businessDistrict: { type: string }
+                latitude: { type: number, minimum: -90, maximum: 90 }
+                longitude: { type: number, minimum: -180, maximum: 180 }
+                limit: { type: integer, default: 5, minimum: 1 }
       responses:
-        "200": { description: Ranked proactive contextual recommendations }
+        "200":
+          description: Ranked proactive contextual recommendations
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [recommendations]
+                properties:
+                  recommendations:
+                    type: array
+                    items: { $ref: "#/components/schemas/ContextRecommendationItem" }
